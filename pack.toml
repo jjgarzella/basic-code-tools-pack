@@ -1,0 +1,17 @@
+# basic-code-tools — a Gas City pack of general-purpose code tooling.
+#
+# A formula pack: it ships reusable coding formulas that rigs can import.
+# Its first formula, `translate`, ports a source language/version to a
+# target one under a ralph loop, handling both executable code and proofs.
+# The pack defines no agents or named sessions of its own — import it
+# alongside a role-providing pack.
+#
+# Import into a rig via city.toml:
+#   [[rigs]]
+#   name = "my-rig"
+#   [rigs.imports.basic-code-tools]
+#   source = "packs/basic-code-tools"
+
+[pack]
+name = "basic-code-tools"
+schema = 2
