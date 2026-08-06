@@ -439,23 +439,175 @@ and the resolved translate.* config are recorded on the root bead; this step is
 closed pass.
 '''
 
-# --- study-target-idiom: durable STYLE guide (fleshed out by the study-target-idiom bead) ---
+# --- study-target-idiom: durable STYLE guide (docs/configs + code + paradigm shift) ---
 [[steps]]
 id = "study-target-idiom"
 title = "Study target idiom -> durable STYLE guide"
 needs = ["workspace-setup"]
-description = """
-[STUB — fleshed out by its own bead.]
+description = '''
+Learn how the TARGET wants to be written, then distill it into a durable STYLE
+guide the loop reads every iteration. Idiom is qualitative — the paradigm rung is
+self-review body guidance, NOT a hard convergence blocker (see the acceptance
+gate) — so this step SURFACES the raw conventions mechanically and then asks YOU
+to synthesize them. No Go/bash line judges what is idiomatic.
 
-Gather target idiom in priority order: (1) target repo convention docs/configs
-(AGENTS.md, CLAUDE.md, CONTRIBUTING, .editorconfig, formatter/linter configs)
-and existing target code; (2) a source->target paradigm-shift note; (3) a
-language idiom baseline (naming, error handling). Emit a durable STYLE guide on
-the root bead and STYLE.md in the worktree, read each iteration.
+The guide has three parts, gathered in PRIORITY order:
+  1. Target repo conventions — the repo's own convention docs + tool configs
+     (AGENTS.md, CLAUDE.md, CONTRIBUTING, .editorconfig, formatter/linter
+     configs) and the idiom of the EXISTING target code. These OUTRANK any
+     general advice: when the repo states a rule, the repo wins.
+  2. Source -> target paradigm shift — what structurally changes crossing from
+     {{source_lang}} to {{target_lang}} (e.g. OO -> functional: immutability,
+     pure functions, ADTs + pattern-matching over class hierarchies + virtual
+     dispatch; manual memory -> ownership/borrowing; nil -> Option).
+  3. Language idiom baseline — naming, module/package layout, and error handling
+     (exceptions vs Result/Option/error values) for {{target_lang}}, used only
+     where the repo itself is silent.
 
-Exit criteria: STYLE guide recorded on the root bead and written to STYLE.md in
-work_dir.
-"""
+**1. Resolve the root + the settled workspace (workspace-setup recorded both):**
+```bash
+set -uo pipefail
+json_payload() { awk 'found || /^[[:space:]]*[[{]/{ found=1; print }'; }
+echo "[study-target-idiom] GC_AGENT=${GC_AGENT:-} GC_BEAD_ID=${GC_BEAD_ID:-} PWD=$PWD"
+gc bd heartbeat "$GC_BEAD_ID" || true
+
+ROOT=$(bd show "$GC_BEAD_ID" --json 2>/dev/null | json_payload \
+  | jq -r 'if type=="array" then .[0] else . end | .metadata["gc.root_bead_id"] // empty')
+[ -z "$ROOT" ] && ROOT="$GC_BEAD_ID"   # single-bead molecule: the bead is its own root
+ROOT_JSON=$(bd show "$ROOT" --json 2>/dev/null | json_payload)
+meta() { printf '%s' "$ROOT_JSON" | jq -r --arg k "$1" 'if type=="array" then .[0] else . end | .metadata[$k] // ""'; }
+
+WORK_DIR=$(meta translate.work_dir);  [ -n "$WORK_DIR" ]    || WORK_DIR=$(meta gc.work_dir)
+TARGET_LANG=$(meta translate.target_lang); [ -n "$TARGET_LANG" ] || TARGET_LANG="{{target_lang}}"
+SRC_LANG=$(meta translate.source_lang);    [ -n "$SRC_LANG" ]    || SRC_LANG="{{source_lang}}"
+TARGET_KIND=$(meta translate.target_kind); case "$TARGET_KIND" in code|proof) ;; *) TARGET_KIND="code" ;; esac
+LINT_CMD=$(meta translate.lint_command)
+FORMAT_CMD=$(meta translate.format_command)
+
+if [ -z "$WORK_DIR" ] || [ ! -d "$WORK_DIR" ]; then
+  echo "[study-target-idiom] no usable work_dir on root $ROOT (translate.work_dir='$WORK_DIR') -> run workspace-setup first" >&2
+  exit 1
+fi
+cd "$WORK_DIR" || { echo "[study-target-idiom] cannot cd into work_dir $WORK_DIR" >&2; exit 1; }
+echo "[study-target-idiom] studying target=$TARGET_LANG kind=$TARGET_KIND source=$SRC_LANG in $WORK_DIR"
+```
+
+**2. Surface the target's OWN conventions (docs + tool configs):**
+Print every convention doc and tool config the repo ships. These are the
+highest-priority source and, for the linter/formatter, name the STYLE rung the
+acceptance gate actually enforces.
+```bash
+echo "== convention docs & tool configs =="
+CONV_GLOBS='AGENTS.md CLAUDE.md CONTRIBUTING* CODING_STYLE* STYLEGUIDE* .editorconfig
+.rustfmt.toml rustfmt.toml clippy.toml .clippy.toml
+.prettierrc* .eslintrc* biome.json
+.golangci.yml .golangci.yaml
+ruff.toml .ruff.toml setup.cfg tox.ini .flake8 pyproject.toml
+.scalafmt.conf .clang-format .clang-tidy .swiftlint.yml
+lakefile.lean lakefile.toml lean-toolchain
+Makefile justfile'
+for pat in $CONV_GLOBS; do
+  for f in $pat; do
+    [ -f "$f" ] || continue
+    echo "---- $f ----"
+    sed -n '1,120p' "$f"
+  done
+done 2>/dev/null
+echo "== gate-relevant style tooling: lint_command='${LINT_CMD:-<none>}' format_command='${FORMAT_CMD:-<none>}' =="
+```
+
+**3. Sample the existing TARGET code to mimic:**
+Read a few representative {{target_lang}} sources so the port matches real in-repo
+idiom (naming, file layout, error handling, doc-comment style), not a textbook.
+Prefer non-test, non-generated files.
+```bash
+echo "== existing target-language sources (sample) =="
+case "$(printf '%s' "$TARGET_LANG" | tr 'A-Z' 'a-z')" in
+  rust*)          EXT='rs'   ;;
+  go|golang)      EXT='go'   ;;
+  py*|python*)    EXT='py'   ;;
+  ts|typescript*) EXT='ts'   ;;
+  js|javascript*) EXT='js'   ;;
+  lean*)          EXT='lean' ;;
+  coq)            EXT='v'    ;;
+  hs|haskell*)    EXT='hs'   ;;
+  *)              EXT=''     ;;
+esac
+if [ -n "$EXT" ]; then
+  FILES=$(git ls-files "*.$EXT" 2>/dev/null | grep -Eiv '(^|/)(test|tests|vendor|node_modules|_generated)|\.gen\.' | head -6)
+  [ -z "$FILES" ] && FILES=$(git ls-files "*.$EXT" 2>/dev/null | head -6)
+  for f in $FILES; do
+    echo "---- $f ----"; sed -n '1,80p' "$f"
+  done
+else
+  echo "(unknown target extension for '$TARGET_LANG' — list the tree and read a few sources by hand)"
+  git ls-files | head -40
+fi
+```
+
+**4. Synthesize the STYLE guide.**
+workspace-setup installed a `STYLE.md` skeleton into work_dir. Rewrite it into a
+concrete guide for THIS port, filling all three sections from what steps 2-3
+surfaced. Keep it tight and prescriptive — it is re-read every loop iteration, so
+prefer rules a fresh worker can apply without re-deriving them:
+
+  - **Target conventions (authoritative):** the concrete formatting/naming/layout
+    rules the repo documents or its code demonstrates, and the exact lint/format
+    commands that GATE style (`${LINT_CMD}` / `${FORMAT_CMD}` when non-empty).
+    When the repo contradicts general idiom, record the repo's rule and note it
+    wins.
+  - **{{source_lang}} -> {{target_lang}} paradigm shift:** the structural moves
+    this port must make. For a `code` target lean on paradigm changes
+    (state/mutation model, data modelling, dispatch, error/nil handling); for a
+    `proof` target record statement-preserving idiom (tactic vs term style,
+    namespacing, `simp`/`decide` conventions, how source lemmas map to target
+    theorems) — never weaken a statement to satisfy style.
+  - **Language idiom baseline:** naming, module/package layout, and error-handling
+    convention for {{target_lang}}, used only where the repo is silent.
+
+Write the finished guide to work_dir/STYLE.md (the skeleton shows the section
+structure to fill; replace every placeholder with concrete rules):
+```bash
+cat > STYLE.md <<'STYLE_EOF'
+# Translation STYLE guide
+<!-- Regenerated by study-target-idiom; read every loop iteration. Repo rules win. -->
+
+## 1. Target repo conventions (authoritative)
+- <concrete rules from the docs/configs + code surfaced above>
+
+## 2. Source -> target paradigm shift
+- <the structural moves this port makes>
+
+## 3. Language idiom baseline
+- <naming / layout / error handling, where the repo is silent>
+
+## Style gate
+- lint: <lint_command, or "none">
+- format: <format_command, or "none">
+STYLE_EOF
+```
+STYLE.md is a SCRATCH working file, not part of the port — do NOT `git add` or
+commit it to the target branch (the loop body commits only translated code + its
+generated tests). Durability comes from the root-bead copy written in step 5,
+which survives even a fresh worktree.
+
+**5. Persist the guide durably on the root bead (the loop reads STYLE from here):**
+```bash
+STYLE_TEXT=$(cat STYLE.md)
+[ -n "$STYLE_TEXT" ] || { echo "[study-target-idiom] STYLE.md is empty — author it before closing" >&2; exit 1; }
+bd update "$ROOT" \
+  --set-metadata translate.style="$STYLE_TEXT" \
+  --set-metadata translate.style_ready=1 \
+  --notes "study-target-idiom: STYLE guide authored for $TARGET_LANG ($TARGET_KIND) port; copied to root metadata (translate.style) and work_dir/STYLE.md."
+bd update "$GC_BEAD_ID" --set-metadata gc.outcome=pass --status=closed \
+  --notes "study-target-idiom: STYLE guide recorded on root $ROOT and written to $WORK_DIR/STYLE.md."
+```
+
+Exit criteria: a concrete STYLE guide covering all three sections is written to
+work_dir/STYLE.md AND stored on the root bead as `translate.style`
+(`translate.style_ready=1`); this step is closed pass. plan-translation and the
+loop body read STYLE from the root bead each iteration.
+'''
 
 # --- plan-translation: PORT_PLAN on the root bead (fleshed out by the plan-translation bead) ---
 [[steps]]
