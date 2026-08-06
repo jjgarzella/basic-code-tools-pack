@@ -52,6 +52,7 @@ and the acceptance gate. An empty command means "skip that rung".
 | lint_command | Linter (style rung). |
 | format_command | Formatter in check mode (style rung). |
 | entry_point | How to invoke the unit for differential execution. Empty = the loop body writes a wrapper. |
+| axiom_command | Proof mode: exits 0 iff no new axioms beyond the source. Empty = skip the no-new-axioms rung. |
 
 ## Seed bead (NOT vars — read at runtime)
 
@@ -121,6 +122,45 @@ default = ""
 
 [vars.notify_target]
 description = "Terminal-transition nudge target. Empty => resolve to gasvillage.mayor at runtime."
+default = ""
+
+# --- Rig formula_vars (HOW to build/run/check the target) -------------------
+# These are supplied per target rig via [rigs.formula_vars] (overridable
+# per-sling), and declared here with empty defaults so every reference resolves
+# cleanly (an unresolved {{...}} must never leak into a stamped command). An
+# empty value means "skip that rung / that capability". workspace-setup stamps
+# them onto the root as translate.* config; the acceptance gate and the loop
+# body read them from there.
+[vars.build_command]
+description = "Build/compile the target. From rig formula_vars; empty = skip."
+default = ""
+
+[vars.run_command]
+description = "Run the built target (used when differential execution needs a full run). From rig formula_vars; empty = skip."
+default = ""
+
+[vars.test_command]
+description = "Run the target test suite (ported tests + persisted differential/instantiation tests). From rig formula_vars; empty = skip."
+default = ""
+
+[vars.typecheck_command]
+description = "Type-check / elaborate. For proofs this is the elaboration command (e.g. `lake build`); rung 1 prefers it over build_command. From rig formula_vars; empty = skip."
+default = ""
+
+[vars.lint_command]
+description = "Linter (style rung). From rig formula_vars; empty = skip."
+default = ""
+
+[vars.format_command]
+description = "Formatter in CHECK mode (style rung). From rig formula_vars; empty = skip."
+default = ""
+
+[vars.entry_point]
+description = "How to invoke the unit for differential execution. From rig formula_vars; empty = the loop body writes a wrapper."
+default = ""
+
+[vars.axiom_command]
+description = "Proof mode: exits 0 iff the target introduces no new axioms beyond the source. From rig formula_vars; empty = skip the no-new-axioms rung."
 default = ""
 
 # --- load-context: defensive seed read + resolve lang/kind ---
@@ -228,26 +268,176 @@ target_kind are resolved (`auto` -> concrete) and recorded as `gc.source_lang` /
 downstream steps.
 """
 
-# --- workspace-setup: external target worktree + install check-glue (fleshed out by the workspace-setup bead) ---
+# --- workspace-setup: external target worktree + install check-glue ---
 [[steps]]
 id = "workspace-setup"
 title = "Set up the external target worktree + install the acceptance gate"
 needs = ["load-context"]
-description = """
-[STUB — fleshed out by its own bead.]
+description = '''
+Stand up the target workspace the loop iterates on: an EXTERNAL git worktree of
+{{target_repo}} on a fresh branch cut from {{base_branch}}, living OUTSIDE the
+city/store path (the target repo is not part of the city). Then wire the
+acceptance gate and record the resolved config + work_dir on the root bead so
+every downstream step and the ralph control bead read a settled workspace.
 
-Create the EXTERNAL git worktree for {{target_repo}} on a branch cut from
-{{base_branch}} (the target repo lives outside the city/store path — the ralph
-exec check accepts an external work_dir), install formulas/lib/translate-gate.sh
-into work_dir so the relative exec check resolves there, stamp the resolved rig
-formula_vars (build/run/test/typecheck/lint/format/entry_point) and config onto
-the root bead, and record work_dir on the root so the ralph control bead
-inherits it.
+## How the acceptance gate resolves against an external work_dir
 
-Exit criteria: external target worktree ready on a clean branch off
-{{base_branch}}, translate-gate.sh installed in work_dir, config + work_dir
-recorded on the root bead.
-"""
+The ralph `[steps.check]` is an exec check whose cwd is work_dir. With an
+external work_dir the runtime REJECTS a relative `gc.check_path` (it would
+escape the city/store roots) and accepts only an ABSOLUTE `gc.check_path` that
+lands inside a trusted root (gascity#3029; internal/dispatch/ralph.go). The pack
+ships translate-gate.sh under the city at
+`packs/basic-code-tools/formulas/lib/translate-gate.sh`, which is inside the
+city root — a trusted root — so its ABSOLUTE path is accepted while the external
+worktree is only the process cwd. This step therefore does NOT copy the gate
+into the external work_dir (a copy there is outside every trusted root and would
+be rejected); it resolves the absolute pack path and stamps it as
+`gc.check_path` on the ralph control bead. The ralph-loop step still declares the
+`[steps.check]` block (mode = exec, a non-empty placeholder path, max_attempts =
+30 literal); this step's runtime stamp is what makes the check resolve for the
+external work_dir.
+
+Run this block, then stop:
+
+```bash
+set -uo pipefail
+json_payload() { awk 'found || /^[[:space:]]*[[{]/{ found=1; print }'; }
+echo "[workspace-setup] GC_AGENT=${GC_AGENT:-} GC_BEAD_ID=${GC_BEAD_ID:-} PWD=$PWD"
+gc bd heartbeat "$GC_BEAD_ID" || true
+
+# 1. Resolve the molecule ROOT (load-context recorded the settled context there).
+ROOT=$(bd show "$GC_BEAD_ID" --json 2>/dev/null | json_payload \
+  | jq -r 'if type=="array" then .[0] else . end | .metadata["gc.root_bead_id"] // empty')
+[ -z "$ROOT" ] && ROOT="$GC_BEAD_ID"   # single-bead molecule: the bead is its own root
+
+# 2. Read the settled context off the root (load-context wins; vars fall back).
+ROOT_JSON=$(bd show "$ROOT" --json 2>/dev/null | json_payload)
+meta() { printf '%s' "$ROOT_JSON" | jq -r --arg k "$1" 'if type=="array" then .[0] else . end | .metadata[$k] // ""'; }
+TARGET_REPO=$(meta gc.target_repo); [ -n "$TARGET_REPO" ] || TARGET_REPO="{{target_repo}}"
+TARGET_LANG=$(meta gc.target_lang); [ -n "$TARGET_LANG" ] || TARGET_LANG="{{target_lang}}"
+SRC_LANG=$(meta gc.source_lang)
+TARGET_KIND=$(meta gc.target_kind)
+case "$TARGET_KIND" in code|proof) ;; *) TARGET_KIND="code" ;; esac   # gate expects code|proof
+BASE_BRANCH="{{base_branch}}"; [ -n "$BASE_BRANCH" ] || BASE_BRANCH="main"
+PUSH_REMOTE="{{push_remote}}"
+NOTIFY="{{notify_target}}"   # empty is fine: the gate resolves empty -> gasvillage.mayor
+
+if [ -z "$TARGET_REPO" ]; then
+  echo "[workspace-setup] no target_repo on root $ROOT and no var fallback -> cannot build a worktree" >&2
+  exit 1
+fi
+
+CITY="${GC_CITY:?GC_CITY must be set by the runtime}"
+
+# 3. Create the EXTERNAL worktree, OUTSIDE the city/store path. Keyed on the root
+#    bead id so a resumed worker reuses the same branch + worktree idempotently.
+WT_BASE="${GC_TRANSLATE_WORKTREE_BASE:-$(dirname "$CITY")/gc-translate-worktrees}"
+SLUG=$(printf '%s' "$ROOT" | tr -c 'A-Za-z0-9._-' '-')
+WORK_DIR="$WT_BASE/$SLUG"
+BRANCH="translate/$SLUG"
+
+# Resolve the source repo the worktree is cut from. A local path is used in
+# place; a remote URL is bare-cloned into a sibling cache first.
+SRC_REPO="$TARGET_REPO"
+if printf '%s' "$TARGET_REPO" | grep -Eq '^(https?|git|ssh)://|^[^/]+@[^/:]+:'; then
+  CACHE="$WT_BASE/.cache/$SLUG.git"
+  if [ ! -d "$CACHE" ]; then
+    mkdir -p "$(dirname "$CACHE")"
+    git clone --bare "$TARGET_REPO" "$CACHE" || { echo "[workspace-setup] bare clone failed: $TARGET_REPO" >&2; exit 1; }
+  fi
+  SRC_REPO="$CACHE"
+fi
+if ! git -C "$SRC_REPO" rev-parse --git-dir >/dev/null 2>&1; then
+  echo "[workspace-setup] target_repo is not a git repository: $SRC_REPO" >&2
+  exit 1
+fi
+
+if git -C "$WORK_DIR" rev-parse --git-dir >/dev/null 2>&1; then
+  echo "[workspace-setup] reusing existing worktree at $WORK_DIR"
+else
+  mkdir -p "$WT_BASE"
+  if git -C "$SRC_REPO" show-ref --verify --quiet "refs/heads/$BRANCH"; then
+    git -C "$SRC_REPO" worktree add "$WORK_DIR" "$BRANCH" \
+      || { echo "[workspace-setup] worktree add for existing branch $BRANCH failed" >&2; exit 1; }
+  elif git -C "$SRC_REPO" rev-parse --verify --quiet "$BASE_BRANCH" >/dev/null; then
+    git -C "$SRC_REPO" worktree add -b "$BRANCH" "$WORK_DIR" "$BASE_BRANCH" \
+      || { echo "[workspace-setup] worktree add cutting $BRANCH from $BASE_BRANCH failed" >&2; exit 1; }
+  else
+    echo "[workspace-setup] base_branch $BASE_BRANCH not found in $SRC_REPO -> cannot cut a worktree" >&2
+    exit 1
+  fi
+fi
+
+# 4. Resolve the ABSOLUTE gate path (under the city -> inside a trusted root).
+GATE_ABS="$CITY/packs/basic-code-tools/formulas/lib/translate-gate.sh"
+if [ ! -x "$GATE_ABS" ]; then
+  echo "[workspace-setup] acceptance gate missing or not executable at $GATE_ABS" >&2
+  exit 1
+fi
+
+# 5. Best-effort: install any asset skeletons (STYLE.md / PORT_PLAN) into work_dir.
+ASSETS="$CITY/packs/basic-code-tools/assets"
+if [ -d "$ASSETS" ]; then
+  for f in "$ASSETS"/*; do
+    [ -f "$f" ] || continue
+    [ "$(basename "$f")" = ".gitkeep" ] && continue
+    cp -f "$f" "$WORK_DIR/" 2>/dev/null || true
+  done
+fi
+
+# 6. Stamp the absolute gc.check_path on the ralph control bead (gc.kind=ralph
+#    under this root). This is what makes the exec check resolve for the external
+#    work_dir; a WARN-only fallback keeps setup from failing if the control bead
+#    is not yet queryable (the value is also recorded on the root below).
+CTRL=$(bd list --all --json --limit=0 2>/dev/null | json_payload \
+  | jq -r --arg root "$ROOT" '[ .[] | select(.metadata["gc.root_bead_id"]==$root) | select(.metadata["gc.kind"]=="ralph") | .id ] | (.[0] // "")')
+if [ -n "$CTRL" ]; then
+  bd update "$CTRL" --set-metadata gc.check_path="$GATE_ABS" \
+    || echo "[workspace-setup] WARN could not stamp gc.check_path on control bead $CTRL" >&2
+else
+  echo "[workspace-setup] WARN no ralph control bead found for root $ROOT yet; recorded gc.check_path on root only" >&2
+fi
+
+# 7. Record work_dir + resolved config on the ROOT in ONE write. The check
+#    inherits work_dir from the root; the gate + loop body read translate.* here.
+#    Empty command vars are left unstamped: the gate treats absent == skip.
+UPD=(--set-metadata gc.work_dir="$WORK_DIR"
+     --set-metadata work_dir="$WORK_DIR"
+     --set-metadata translate.work_dir="$WORK_DIR"
+     --set-metadata translate.branch="$BRANCH"
+     --set-metadata translate.base_branch="$BASE_BRANCH"
+     --set-metadata translate.target_kind="$TARGET_KIND"
+     --set-metadata translate.target_repo="$TARGET_REPO"
+     --set-metadata translate.check_path="$GATE_ABS")
+add_meta() { [ -n "$2" ] && UPD+=(--set-metadata "$1=$2"); }
+add_meta translate.target_lang "$TARGET_LANG"
+add_meta translate.source_lang "$SRC_LANG"
+add_meta translate.push_remote "$PUSH_REMOTE"
+add_meta translate.notify_target "$NOTIFY"
+add_meta translate.build_command "{{build_command}}"
+add_meta translate.run_command "{{run_command}}"
+add_meta translate.test_command "{{test_command}}"
+add_meta translate.typecheck_command "{{typecheck_command}}"
+add_meta translate.lint_command "{{lint_command}}"
+add_meta translate.format_command "{{format_command}}"
+add_meta translate.entry_point "{{entry_point}}"
+add_meta translate.axiom_command "{{axiom_command}}"
+bd update "$ROOT" "${UPD[@]}" \
+  --notes "workspace-setup: external worktree $WORK_DIR (branch $BRANCH off $BASE_BRANCH); gc.check_path=$GATE_ABS; translate.* config recorded."
+
+# 8. Close this step pass.
+echo "[workspace-setup] WORK_DIR=$WORK_DIR BRANCH=$BRANCH GATE=$GATE_ABS CTRL=${CTRL:-<none>}"
+git -C "$WORK_DIR" status -sb || true
+bd update "$GC_BEAD_ID" --set-metadata gc.outcome=pass --status=closed \
+  --notes "workspace-setup: worktree $WORK_DIR ready on $BRANCH; gc.check_path stamped on ${CTRL:-<no control bead>}; config + work_dir on root $ROOT."
+```
+
+Exit criteria: an external worktree of {{target_repo}} is checked out on a fresh
+branch off {{base_branch}} OUTSIDE the city/store path; the acceptance gate's
+absolute path is stamped as `gc.check_path` on the ralph control bead; work_dir
+and the resolved translate.* config are recorded on the root bead; this step is
+closed pass.
+'''
 
 # --- study-target-idiom: durable STYLE guide (fleshed out by the study-target-idiom bead) ---
 [[steps]]
