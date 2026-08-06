@@ -797,23 +797,214 @@ this step is closed pass. The loop body reads PORT_PLAN + PROGRESS + STYLE from 
 root bead each iteration.
 '''
 
-# --- translate-loop: ralph [steps.check] over the translation body (fleshed out by the ralph-loop bead) ---
+# --- translate-loop: ralph [steps.check] over the translation body ---
 [[steps]]
 id = "translate-loop"
 title = "Translate loop: ralph [steps.check] = translate-gate.sh (max_attempts literal 30)"
 needs = ["plan-translation"]
 description = """
-[STUB — fleshed out by its own bead (ralph-loop): adds the [steps.check]
-wiring (max_attempts = 30 literal, exec check = translate-gate.sh) and the
-loop-body children.]
+The ralph translation loop. There is NO agent action on this control step — after
+each iteration body (the `translate-iteration` child below) closes, the controller
+runs the acceptance gate under work_dir and either STOPS (converged, or an early
+blocked terminal) or spawns a FRESH polecat for the next attempt, bounded by the
+literal max_attempts cap. State lives entirely in the beads (the root bead's
+translate.* metadata) and git (the target worktree), so each iteration starts from
+clean context and re-derives everything it needs.
 
-The ralph loop. Each iteration a FRESH pool-dispatched worker reads PORT_PLAN +
-PROGRESS + STYLE from the root bead, advances the translation on the target
-worktree, authors the differential/instantiation tests, records progress +
-a per-attempt judgment verdict on the beads, and commits. After the body
-closes, the controller runs translate-gate.sh under work_dir: exit 0 =
-converged/blocked terminal, exit 1 = iterate (bounded by the literal cap).
+## How the check resolves against the EXTERNAL work_dir
 
-Exit criteria: the loop converges (all applicable rungs green) or reaches a
-clean terminal (blocked / capped) — never spins, never auto-closes red.
+The `[steps.check]` block declares the gate as an exec check with a non-empty
+RELATIVE placeholder path (`translate-gate.sh`) and the LITERAL max_attempts = 30.
+Because work_dir is an EXTERNAL worktree outside the city/store path, a relative
+check path would be rejected (it would escape the trusted roots — gascity#3029);
+workspace-setup therefore stamps the gate's ABSOLUTE path — under the city, a
+trusted root — as `gc.check_path` on THIS control bead at runtime, and that stamp
+is what the controller actually runs. The gate's cwd is the external work_dir; the
+gate script itself lives under the city.
+
+## Deterministic vs judgment rungs (mirrors mol-review-loop's review.verdict)
+
+The gate (formulas/lib/translate-gate.sh) runs the DETERMINISTIC rungs itself under
+work_dir — checker (compile/elaborate + no sorry/admit/stub tokens + no new
+axioms), ported + persisted tests, and the configured formatter/linter — and reads
+the per-attempt JUDGMENT verdict the iteration body records on the ROOT bead
+(`translate.verdict` + `translate.verdict_attempt`, honored only when the tagged
+attempt equals the current one). Convergence = every APPLICABLE deterministic rung
+green AND the body's verdict for THIS attempt is `pass`. A body `blocked` verdict,
+or 4 consecutive attempts with no reduction in failing rungs, is an early
+`blocked-needs-human` terminal. On the literal cap the runtime closes the control
+bead gc.outcome=fail (translate-gate.sh stamps translate.loop_outcome=capped-fail
+on that transition). The loop NEVER spins forever and NEVER auto-closes on red —
+the terminals step branches on translate.loop_outcome.
+
+Exit criteria: the loop converges (all applicable rungs green + verdict=pass) or
+reaches a clean terminal (blocked-needs-human / capped-fail).
 """
+
+[steps.check]
+# Iteration cap = 30 (LITERAL; max_attempts is parsed as an int BEFORE variable
+# substitution, so it cannot be templated — a variant needing a different cap sets
+# its own literal). On cap exhaustion the control bead closes gc.outcome=fail with
+# no spin and no abort_scope; translate-gate.sh stamps translate.loop_outcome=
+# capped-fail on that transition so the terminals step sees a uniform signal.
+max_attempts = 30
+
+[steps.check.check]
+mode = "exec"
+# Non-empty RELATIVE placeholder required by the compiler. workspace-setup OVERRIDES
+# gc.check_path on this control bead with the gate's ABSOLUTE path at runtime,
+# because the external work_dir rejects a relative check path (gascity#3029).
+path = "translate-gate.sh"
+# Generous bound: the gate itself runs the target build + full test suite +
+# formatter/linter, which can be slow for a real port.
+timeout = "1800s"
+
+[[steps.children]]
+id = "translate-iteration"
+title = "Translate iteration: advance the port, author differential/instantiation tests, record verdict"
+metadata = { "gc.run_target" = "gasvillage.polecat" }
+description = '''
+One ralph iteration, pool-dispatched to a FRESH polecat (gc.run_target=
+gasvillage.polecat) so every attempt starts from clean context. You read the
+durable plan (PORT_PLAN + PROGRESS + STYLE) off the root bead, advance the
+translation on the external target worktree, author the differential/instantiation
+tests that PROVE correctness (committed as real target tests), update PROGRESS, and
+record your per-attempt JUDGMENT verdict on the root. You do NOT close the loop or
+decide the terminal — the controller runs the acceptance gate after this body
+closes and owns convergence/iterate/blocked (see the control step above).
+
+**1. Resolve the root, THIS attempt, and the settled workspace:**
+```bash
+set -uo pipefail
+json_payload() { awk 'found || /^[[:space:]]*[[{]/{ found=1; print }'; }
+echo "[translate-iteration] GC_AGENT=${GC_AGENT:-} GC_BEAD_ID=${GC_BEAD_ID:-} PWD=$PWD"
+gc bd heartbeat "$GC_BEAD_ID" || true
+
+SELF_JSON=$(bd show "$GC_BEAD_ID" --json 2>/dev/null | json_payload)
+selfmeta() { printf '%s' "$SELF_JSON" | jq -r --arg k "$1" 'if type=="array" then .[0] else . end | .metadata[$k] // ""'; }
+ROOT=$(selfmeta gc.root_bead_id); [ -n "$ROOT" ] || ROOT="$GC_BEAD_ID"
+# THIS iteration's attempt — it MUST equal the number the gate computes (the gate
+# reads GC_ITERATION = this attempt's gc.attempt). Tag the verdict with it so the
+# gate honors it; a verdict tagged with a different attempt is ignored as stale.
+ATTEMPT=$(selfmeta gc.attempt); case "$ATTEMPT" in ''|*[!0-9]*) ATTEMPT=1 ;; esac
+
+ROOT_JSON=$(bd show "$ROOT" --json 2>/dev/null | json_payload)
+meta() { printf '%s' "$ROOT_JSON" | jq -r --arg k "$1" 'if type=="array" then .[0] else . end | .metadata[$k] // ""'; }
+WORK_DIR=$(meta translate.work_dir);   [ -n "$WORK_DIR" ] || WORK_DIR=$(meta gc.work_dir)
+TARGET_LANG=$(meta translate.target_lang)
+SRC_LANG=$(meta translate.source_lang)
+TARGET_KIND=$(meta translate.target_kind); case "$TARGET_KIND" in code|proof) ;; *) TARGET_KIND="code" ;; esac
+BRANCH=$(meta translate.branch)
+PUSH_REMOTE=$(meta translate.push_remote)
+ENTRY_POINT=$(meta translate.entry_point)
+PORT_PLAN=$(meta translate.port_plan)
+PROGRESS=$(meta translate.progress)
+STYLE=$(meta translate.style)
+
+if [ -z "$WORK_DIR" ] || [ ! -d "$WORK_DIR" ]; then
+  echo "[translate-iteration] no usable work_dir on root $ROOT (translate.work_dir='$WORK_DIR')" >&2
+  # Cannot advance the port without the worktree. Record an iterate verdict for
+  # THIS attempt; a persistent infra failure trips the gate's no-progress detector
+  # into a blocked-needs-human terminal within 4 attempts instead of spinning.
+  bd update "$ROOT" --set-metadata translate.verdict=iterate --set-metadata translate.verdict_attempt="$ATTEMPT"
+  bd update "$GC_BEAD_ID" --set-metadata gc.outcome=pass --status=closed \
+    --notes "translate-iteration attempt $ATTEMPT: work_dir missing ($WORK_DIR) — cannot advance; verdict=iterate."
+  exit 0
+fi
+cd "$WORK_DIR" || { echo "[translate-iteration] cannot cd into $WORK_DIR" >&2; exit 1; }
+```
+
+**2. Re-materialize the durable inputs and read them (every iteration):**
+PORT_PLAN, PROGRESS, and STYLE live durably on the ROOT bead so they survive a
+fresh worktree/context. Write them back into work_dir as SCRATCH working files —
+read PORT_PLAN + STYLE, update PROGRESS. These files are NOT part of the port; do
+NOT `git add` them.
+```bash
+[ -n "$PORT_PLAN" ] && printf '%s\n' "$PORT_PLAN" > PORT_PLAN.md
+[ -n "$PROGRESS" ]  && printf '%s\n' "$PROGRESS"  > PROGRESS.md
+[ -n "$STYLE" ]     && printf '%s\n' "$STYLE"     > STYLE.md
+echo "== PORT_PLAN =="; sed -n '1,200p' PORT_PLAN.md 2>/dev/null
+echo "== PROGRESS ==";  sed -n '1,200p' PROGRESS.md  2>/dev/null
+echo "== STYLE ==";     sed -n '1,120p' STYLE.md     2>/dev/null
+echo "[translate-iteration] attempt=$ATTEMPT target=$TARGET_LANG kind=$TARGET_KIND source=$SRC_LANG in $WORK_DIR"
+```
+
+**3. Advance the translation (YOUR work — judgment, no Go/bash decides it):**
+Work the PORT_PLAN in its dependency order. Pick up at the first unit PROGRESS does
+not yet have checked off and translate the next unit(s) this attempt (a leaf-first,
+few-units-per-iteration cadence keeps each attempt reviewable; a small port may
+finish in one). For each unit:
+  - Honor the FIDELITY contract in PORT_PLAN exactly. For `code`: preserve the
+    public API / signatures verbatim. For `proof`: preserve the theorem STATEMENTS
+    verbatim — NEVER weaken a statement, drop a hypothesis, or add one to make it
+    elaborate (a weaker statement that typechecks is a FAILURE the fidelity rung
+    rejects).
+  - Write idiomatic {{target_lang}} per STYLE — the target repo's own conventions
+    win over general idiom. Introduce no `sorry`/`admit`/stub/`unimplemented!`/
+    `todo!`/`panic("not implemented")` on the changed lines (the checker rung bans
+    them), and add no new axioms beyond the source (proof mode).
+
+**4. Author the correctness tests, committed as REAL target tests:**
+This is the judgment half of the exercise-and-persist rung — author ADEQUATE tests;
+the gate then runs them deterministically.
+  - `code`: differential execution — run the SOURCE and the TARGET over
+    representative + EDGE inputs (empty, 0, negative, overflow, off-by-one) and
+    assert identical outputs. Invoke the unit via `${ENTRY_POINT:-a small wrapper
+    you write}`. Persist these as a real unit-test suite in the target's test layout
+    so the gate's test command exercises them.
+  - `proof`: instantiate the theorems at concrete/edge cases and `#eval`/`decide`
+    any computable content, committed as `example`/`#guard` check-lemmas that MUST
+    elaborate; where the source is itself executable, compare its evaluations
+    differentially.
+
+**5. Commit the translated code + its generated tests (ONLY those):**
+```bash
+# Add ONLY the translated sources + their generated tests. NEVER `git add -A` /
+# `git add .` — that would sweep the scratch STYLE.md/PORT_PLAN.md/PROGRESS.md
+# working files into the port. List the paths you created/changed this attempt.
+git add <translated source files> <generated test files>
+if git diff --cached --quiet; then
+  echo "[translate-iteration] nothing staged to commit this attempt"
+else
+  git commit -m "translate($TARGET_LANG): <units advanced this attempt>"
+  if [ -n "$PUSH_REMOTE" ] && [ -n "$BRANCH" ]; then
+    git push "$PUSH_REMOTE" "HEAD:$BRANCH" || echo "[translate-iteration] push to $PUSH_REMOTE failed (non-fatal; local branch holds the work)" >&2
+  fi
+fi
+```
+
+**6. Update PROGRESS, record the per-attempt verdict on the root, and close:**
+Check off every unit that is now translated AND has green tests; refresh the last-
+attempt notes. Then decide the verdict (JUDGMENT):
+  - `pass`    — every PORT_PLAN unit is translated, the fidelity contract holds, and
+                adequate differential/instantiation tests are committed. You believe
+                the port is COMPLETE and FAITHFUL. (The gate still confirms the
+                deterministic rungs; if a build/test/style rung is red it iterates
+                regardless, so `pass` is safe to assert when you are done.)
+  - `iterate` — units remain, tests are incomplete, or you advanced but more work is
+                needed. The default while the port is unfinished.
+  - `blocked` — genuinely stuck in a way iterating cannot fix: an unweakenable
+                fidelity conflict, a contradiction in the plan, or a missing
+                capability/access. Use SPARINGLY — it ends the loop for a human.
+```bash
+# Rewrite PROGRESS.md above (check off finished units; update the notes), then:
+PROG_TEXT=$(cat PROGRESS.md 2>/dev/null)
+VERDICT=iterate   # pass | iterate | blocked — set from the criteria above
+bd update "$ROOT" \
+  --set-metadata translate.verdict="$VERDICT" \
+  --set-metadata translate.verdict_attempt="$ATTEMPT" \
+  ${PROG_TEXT:+--set-metadata translate.progress="$PROG_TEXT"} \
+  --notes "translate-iteration attempt $ATTEMPT: verdict=$VERDICT ($TARGET_LANG/$TARGET_KIND); PROGRESS updated."
+# Set the verdict BEFORE closing: the gate (blocked by this body) runs after this
+# closes and reads the verdict tagged with this attempt.
+bd update "$GC_BEAD_ID" --set-metadata gc.outcome=pass --status=closed \
+  --notes "translate-iteration attempt $ATTEMPT closed: verdict=$VERDICT."
+```
+
+Exit criteria: this attempt advanced the port on the worktree (translated units +
+committed differential/instantiation tests), PROGRESS + a verdict tagged with THIS
+attempt are recorded on the root bead, and this body bead is closed pass. The
+controller then runs translate-gate.sh under work_dir: all applicable rungs green +
+verdict=pass -> exit 0 (converged); verdict=blocked or no-progress -> exit 0 with a
+blocked terminal stamp; otherwise -> exit 1 (next attempt, bounded by the cap).
+'''
