@@ -609,21 +609,193 @@ work_dir/STYLE.md AND stored on the root bead as `translate.style`
 loop body read STYLE from the root bead each iteration.
 '''
 
-# --- plan-translation: PORT_PLAN on the root bead (fleshed out by the plan-translation bead) ---
+# --- plan-translation: PORT_PLAN + PROGRESS scaffold on the root bead ---
 [[steps]]
 id = "plan-translation"
 title = "Plan the translation -> PORT_PLAN on the root bead"
 needs = ["load-context", "study-target-idiom"]
-description = """
-[STUB — fleshed out by its own bead.]
+description = '''
+Turn the settled context (load-context) and the STYLE guide (study-target-idiom)
+into a durable PORT_PLAN on the root bead, plus a PROGRESS scaffold the loop body
+advances. The plan is the loop's contract: WHAT to translate, in WHAT order, WHAT
+must stay faithful to the source, and HOW correctness is proven and persisted as
+real target tests. Planning is judgment — this step SURFACES the source + context
+mechanically and then asks YOU to author the plan; no Go/bash line decides the
+decomposition or the fidelity contract.
 
-Using the loaded context and the STYLE guide, produce a PORT_PLAN on the root
-bead: the units to translate, their order, the fidelity contract (public
-API/theorem statements to preserve), and the differential/instantiation test
-strategy. The loop body reads PORT_PLAN + STYLE + PROGRESS each iteration.
+The loop body reads translate.port_plan + translate.progress + translate.style
+from the root bead every iteration (all three survive a fresh worktree). The
+acceptance gate reads translate.has_tests (which this step settles) to decide
+whether the ported-tests rung applies.
 
-Exit criteria: PORT_PLAN recorded on the root bead.
-"""
+**1. Resolve the root + the settled context (load-context + workspace-setup wrote it):**
+```bash
+set -uo pipefail
+json_payload() { awk 'found || /^[[:space:]]*[[{]/{ found=1; print }'; }
+echo "[plan-translation] GC_AGENT=${GC_AGENT:-} GC_BEAD_ID=${GC_BEAD_ID:-} PWD=$PWD"
+gc bd heartbeat "$GC_BEAD_ID" || true
+
+ROOT=$(bd show "$GC_BEAD_ID" --json 2>/dev/null | json_payload \
+  | jq -r 'if type=="array" then .[0] else . end | .metadata["gc.root_bead_id"] // empty')
+[ -z "$ROOT" ] && ROOT="$GC_BEAD_ID"   # single-bead molecule: the bead is its own root
+ROOT_JSON=$(bd show "$ROOT" --json 2>/dev/null | json_payload)
+meta() { printf '%s' "$ROOT_JSON" | jq -r --arg k "$1" 'if type=="array" then .[0] else . end | .metadata[$k] // ""'; }
+
+WORK_DIR=$(meta translate.work_dir);        [ -n "$WORK_DIR" ]    || WORK_DIR=$(meta gc.work_dir)
+TARGET_LANG=$(meta translate.target_lang);  [ -n "$TARGET_LANG" ] || TARGET_LANG="{{target_lang}}"
+SRC_LANG=$(meta translate.source_lang);     [ -n "$SRC_LANG" ]    || SRC_LANG=$(meta gc.source_lang)
+[ -n "$SRC_LANG" ] || SRC_LANG="{{source_lang}}"
+TARGET_KIND=$(meta translate.target_kind);  case "$TARGET_KIND" in code|proof) ;; *) TARGET_KIND="code" ;; esac
+BRANCH=$(meta translate.branch)
+ENTRY_POINT=$(meta translate.entry_point)
+STYLE_TEXT=$(meta translate.style)
+
+if [ -z "$WORK_DIR" ] || [ ! -d "$WORK_DIR" ]; then
+  echo "[plan-translation] no usable work_dir on root $ROOT (translate.work_dir='$WORK_DIR') -> run workspace-setup first" >&2
+  exit 1
+fi
+cd "$WORK_DIR" || { echo "[plan-translation] cannot cd into work_dir $WORK_DIR" >&2; exit 1; }
+[ -n "$STYLE_TEXT" ] || echo "[plan-translation] WARN no translate.style on root $ROOT — study-target-idiom should run first (proceeding)" >&2
+echo "[plan-translation] planning target=$TARGET_LANG kind=$TARGET_KIND source=$SRC_LANG in $WORK_DIR"
+```
+
+**2. Re-read the SEED for the substantive "what":**
+The seed is authoritative for scope. Note, in priority order: the units/area to
+port, then any OPTIONAL sharpeners — golden input/output examples the port must
+reproduce, a "translate the statement/signature verbatim" directive, and a
+source-ref pin (exact commit/tag/path of the SOURCE to port from).
+```bash
+CONVOY_STATUS=$(gc convoy status {{convoy_id}} --json 2>/dev/null)
+SEED_BEAD_ID=$(printf '%s' "$CONVOY_STATUS" | jq -r 'if (.children | length) == 1 then .children[0].id else empty end')
+[ -z "$SEED_BEAD_ID" ] && SEED_BEAD_ID="$ROOT"
+echo "== seed bead $SEED_BEAD_ID =="
+bd show "$SEED_BEAD_ID" --json 2>/dev/null | json_payload \
+  | jq -r 'if type=="array" then .[0] else . end | .title, "", .description'
+```
+
+**3. Locate + surface the SOURCE to enumerate units from:**
+The source lives where the seed's source-ref points (a local path/dir wins; a
+pinned commit/tag is checked out from there). Surface it so you can decompose it;
+if the seed pins no inspectable source, author the plan from the seed description
++ golden I/O instead (defensive — never escalate here, and never fabricate units
+the seed does not imply).
+```bash
+# Set SRC_DIR to the source location the seed names (a local path/dir), else "".
+SRC_DIR=""   # e.g. SRC_DIR=/abs/path/to/source, decided from the seed read above
+if [ -n "$SRC_DIR" ] && [ -d "$SRC_DIR" ]; then
+  echo "== source tree at $SRC_DIR (sample) =="
+  ( cd "$SRC_DIR" && { git ls-files 2>/dev/null || find . -type f; } | head -60 )
+  # Detect whether the SOURCE ships tests (drives the gate's ported-tests rung).
+  SRC_HAS_TESTS=$( ( cd "$SRC_DIR" && { git ls-files 2>/dev/null || find . -type f; } ) \
+    | grep -Eiq '(^|/)(test|tests|spec|__tests__)|_test\.|\.test\.|test_' && echo true || echo false )
+else
+  echo "[plan-translation] no inspectable source dir — planning from the seed + golden I/O"
+  SRC_HAS_TESTS=false
+fi
+# On SRC_LANG=unknown/auto, pin it now from the source you just surfaced
+# (extensions/build files): *.py->python, *.rs->rust, *.lean->lean4, *.v->coq,
+# *.hs->haskell, ...  Leave as-is if still genuinely undeterminable.
+case "$SRC_LANG" in unknown|auto|"") : ;; *) : ;; esac   # set SRC_LANG=<detected> when you can
+echo "[plan-translation] SRC_LANG=$SRC_LANG SRC_HAS_TESTS=$SRC_HAS_TESTS"
+```
+
+**4. Author the PORT_PLAN.**
+workspace-setup installed a `PORT_PLAN.md` skeleton into work_dir. Rewrite it into
+a concrete plan for THIS port, filling every section from what steps 2-3 surfaced.
+Keep it tight and prescriptive — a fresh worker re-reads it each iteration:
+
+  - **Units (dependency-ordered):** every unit to translate, ORDERED so each
+    depends only on earlier ones (leaf modules/functions/lemmas first). Give
+    source location -> target location for each. This ordering IS the plan.
+  - **Fidelity contract:** what must correspond to the source and MUST NOT drift.
+    For `code`: the public API / signatures to preserve verbatim. For `proof`: the
+    theorem STATEMENTS to preserve verbatim — no weakening, no extra hypotheses (a
+    weaker statement that typechecks is a FAILURE, per the acceptance gate).
+  - **Test strategy (differential / instantiation):** how each unit's correctness
+    is proven and persisted as REAL target tests. For `code`: differential
+    execution over representative + edge inputs (empty, 0, negative, overflow,
+    off-by-one), invoked via `${ENTRY_POINT:-a wrapper the loop body writes}`,
+    committed as a target unit-test suite. For `proof`: instantiate theorems at
+    concrete/edge cases, `#eval`/`decide` any computable content, and commit
+    `example`/`#guard` check-lemmas that must elaborate; where the source is
+    executable, compare its evaluations differentially.
+
+Write the finished plan to work_dir/PORT_PLAN.md (the skeleton shows the section
+structure; replace every placeholder with concrete content):
+```bash
+cat > PORT_PLAN.md <<'PLAN_EOF'
+# PORT_PLAN
+
+## Target
+- language: <target_lang>
+- kind: <code|proof>
+- repo/branch: <target_repo @ branch>
+
+## Units (dependency-ordered)
+1. <unit> — <source location> -> <target location>  [depends on: <earlier units>]
+
+## Fidelity contract
+- <public API/signatures (code) or theorem statements (proof) to preserve verbatim>
+
+## Test strategy (differential / instantiation)
+- <per-unit differential/instantiation tests + where they are committed>
+
+## Source tests
+- has_tests: <true|false>
+- porting: <how the source tests are translated, or n/a>
+PLAN_EOF
+```
+
+**5. Scaffold PROGRESS from the plan's units:**
+Seed one unchecked checkbox per PORT_PLAN unit, in the same order. The loop body
+overwrites the notes/verdict sections each iteration and checks a unit off only
+once it is translated AND its tests are green.
+```bash
+cat > PROGRESS.md <<'PROG_EOF'
+# PROGRESS
+<!-- Updated by the loop body each iteration; read alongside PORT_PLAN + STYLE. -->
+
+## Units
+- [ ] <unit 1, matching PORT_PLAN order>
+
+## Last attempt notes
+- (none yet)
+
+## Verdict log
+- (none yet)
+PROG_EOF
+```
+PORT_PLAN.md and PROGRESS.md are SCRATCH working files, not part of the port — do
+NOT `git add` or commit them to the target branch (the loop body commits only
+translated code + its generated tests). Durability comes from the root-bead copies
+written next, which survive even a fresh worktree.
+
+**6. Persist the plan + progress durably on the root bead, and settle has_tests:**
+```bash
+PLAN_TEXT=$(cat PORT_PLAN.md)
+PROG_TEXT=$(cat PROGRESS.md)
+[ -n "$PLAN_TEXT" ] || { echo "[plan-translation] PORT_PLAN.md is empty — author it before closing" >&2; exit 1; }
+[ -n "$PROG_TEXT" ] || { echo "[plan-translation] PROGRESS.md is empty — scaffold it before closing" >&2; exit 1; }
+UPD=(--set-metadata translate.port_plan="$PLAN_TEXT"
+     --set-metadata translate.progress="$PROG_TEXT"
+     --set-metadata translate.plan_ready=1
+     --set-metadata translate.has_tests="$SRC_HAS_TESTS")
+# Pin source_lang if plan-translation resolved it from unknown/auto.
+case "$SRC_LANG" in unknown|auto|"") ;; *) UPD+=(--set-metadata translate.source_lang="$SRC_LANG") ;; esac
+bd update "$ROOT" "${UPD[@]}" \
+  --notes "plan-translation: PORT_PLAN + PROGRESS authored for $TARGET_LANG ($TARGET_KIND) port; copied to root (translate.port_plan/progress) and work_dir. has_tests=$SRC_HAS_TESTS; source_lang=$SRC_LANG."
+bd update "$GC_BEAD_ID" --set-metadata gc.outcome=pass --status=closed \
+  --notes "plan-translation: PORT_PLAN + PROGRESS scaffold recorded on root $ROOT and written to $WORK_DIR."
+```
+
+Exit criteria: a concrete, dependency-ordered PORT_PLAN (units + order + fidelity
+contract + differential/instantiation test strategy) is written to
+work_dir/PORT_PLAN.md AND stored on the root bead as translate.port_plan
+(translate.plan_ready=1); a PROGRESS scaffold is written to work_dir/PROGRESS.md
+and stored as translate.progress; translate.has_tests is settled for the gate; and
+this step is closed pass. The loop body reads PORT_PLAN + PROGRESS + STYLE from the
+root bead each iteration.
+'''
 
 # --- translate-loop: ralph [steps.check] over the translation body (fleshed out by the ralph-loop bead) ---
 [[steps]]
