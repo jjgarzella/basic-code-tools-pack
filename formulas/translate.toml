@@ -12,12 +12,16 @@ below).
 ## Step DAG
 
     load-context -> workspace-setup -> study-target-idiom -> plan-translation
-                 -> translate-loop (ralph [steps.check]) -> workflow-finalize
+                 -> translate-loop (ralph [steps.check]) -> terminals
 
 load-context and study-target-idiom both feed plan-translation. The loop body
 is a fresh pool-dispatched worker per iteration; the acceptance gate
 (formulas/lib/translate-gate.sh) runs after each iteration and decides
-converge / iterate / blocked.
+converge / iterate / blocked. `terminals` runs once the loop reaches a terminal
+(converged / capped-fail / blocked-needs-human) and owns the DURABLE outcome:
+green closes the unit bead; fail/blocked marks it blocked and mails the mayor.
+(The compiler appends its own `workflow-finalize` control step after `terminals`
+to close out the molecule.)
 
 ## Variables
 
@@ -1007,4 +1011,173 @@ attempt are recorded on the root bead, and this body bead is closed pass. The
 controller then runs translate-gate.sh under work_dir: all applicable rungs green +
 verdict=pass -> exit 0 (converged); verdict=blocked or no-progress -> exit 0 with a
 blocked terminal stamp; otherwise -> exit 1 (next attempt, bounded by the cap).
+'''
+
+# --- terminals: the durable terminal transition (green vs fail/blocked) ---
+[[steps]]
+id = "terminals"
+title = "Terminals: green -> close unit + drain; fail/blocked -> mark unit blocked, record diff + gate output, mail mayor"
+needs = ["translate-loop"]
+metadata = { "gc.run_target" = "gasvillage.polecat" }
+description = '''
+The DURABLE terminal transition, pool-dispatched to a FRESH polecat
+(gc.run_target=gasvillage.polecat) once the ralph loop reaches a terminal. The
+loop itself never closes the work and never auto-closes red — it only stamps
+`translate.loop_outcome` on the root and fires an EPHEMERAL notify nudge. This
+step owns the durable side: it branches on that outcome and either CLOSES the
+unit bead (green) or marks it BLOCKED and MAILS the mayor a permanent escalation
+bead (fail/blocked). It never spins and never closes a red run as done.
+
+The three terminal values translate-gate.sh stamps (see the gate + the loop
+control step):
+  - `converged`          — every applicable rung green + body verdict=pass.
+  - `capped-fail`        — the loop iterated to the literal max_attempts=30 cap.
+  - `blocked-needs-human`— an early terminal: a body `blocked` verdict, or the
+                           no-progress detector tripped (stalled attempts).
+
+Run exactly this block, then stop:
+
+```bash
+set -uo pipefail
+json_payload() { awk 'found || /^[[:space:]]*[[{]/{ found=1; print }'; }
+echo "[terminals] GC_AGENT=${GC_AGENT:-} GC_BEAD_ID=${GC_BEAD_ID:-} PWD=$PWD"
+gc bd heartbeat "$GC_BEAD_ID" || true
+
+# 1. Resolve the molecule ROOT (== the seed/unit bead) and read its terminal state.
+ROOT=$(bd show "$GC_BEAD_ID" --json 2>/dev/null | json_payload \
+  | jq -r 'if type=="array" then .[0] else . end | .metadata["gc.root_bead_id"] // empty')
+[ -z "$ROOT" ] && ROOT="$GC_BEAD_ID"   # single-bead molecule: the bead is its own root
+
+ROOT_JSON=$(bd show "$ROOT" --json 2>/dev/null | json_payload)
+meta() { printf '%s' "$ROOT_JSON" | jq -r --arg k "$1" 'if type=="array" then .[0] else . end | .metadata[$k] // ""'; }
+ROOT_STATUS=$(printf '%s' "$ROOT_JSON" | jq -r 'if type=="array" then .[0] else . end | .status // ""')
+OUTCOME=$(meta translate.loop_outcome)
+WORK_DIR=$(meta translate.work_dir);   [ -n "$WORK_DIR" ] || WORK_DIR=$(meta gc.work_dir)
+BRANCH=$(meta translate.branch)
+BASE_BRANCH=$(meta translate.base_branch); [ -n "$BASE_BRANCH" ] || BASE_BRANCH="main"
+PUSH_REMOTE=$(meta translate.push_remote)
+TARGET_LANG=$(meta translate.target_lang)
+TARGET_KIND=$(meta translate.target_kind)
+BLOCKED_REASON=$(meta translate.blocked_reason)
+LAST_SIGNATURE=$(meta translate.last_signature)
+GATE_TAIL=$(meta translate.last_gate_output)
+NOTIFY=$(meta translate.notify_target); [ -n "$NOTIFY" ] || NOTIFY="gasvillage.mayor"
+HANDLED=$(meta translate.terminal_handled)
+echo "[terminals] root=$ROOT outcome=${OUTCOME:-<none>} work_dir=${WORK_DIR:-<none>} branch=${BRANCH:-<none>}"
+
+# 2. Idempotence: a resumed/re-run terminals must not re-mail or flip a settled
+#    unit bead. If a prior run already handled THIS outcome, just close + drain.
+if [ -n "$HANDLED" ] && [ "$HANDLED" = "$OUTCOME" ]; then
+  echo "[terminals] already handled outcome=$OUTCOME (root_status=$ROOT_STATUS); closing this step only"
+  bd update "$GC_BEAD_ID" --set-metadata gc.outcome=pass --status=closed \
+    --notes "terminals: outcome=$OUTCOME already handled on root $ROOT; no-op re-run."
+  gc runtime drain-ack
+  exit 0
+fi
+
+# 3. Best-effort last-diff snapshot from the target worktree (inline evidence for
+#    both terminals). Never fatal: a missing/unreadable worktree just yields no diff.
+DIFF_STAT=""
+if [ -n "$WORK_DIR" ] && git -C "$WORK_DIR" rev-parse --git-dir >/dev/null 2>&1; then
+  DIFF_STAT=$(git -C "$WORK_DIR" diff --stat "${BASE_BRANCH}...HEAD" 2>/dev/null \
+    || git -C "$WORK_DIR" diff --stat "$BASE_BRANCH" 2>/dev/null || true)
+fi
+
+case "$OUTCOME" in
+  converged)
+    # GREEN. The iterations already committed the target + its generated tests.
+    # Make the push idempotent (only when a remote is configured), then CLOSE the
+    # unit bead as done. No mail on a clean pass.
+    if [ -n "$PUSH_REMOTE" ] && [ -n "$BRANCH" ] && [ -n "$WORK_DIR" ] \
+        && git -C "$WORK_DIR" rev-parse --git-dir >/dev/null 2>&1; then
+      git -C "$WORK_DIR" push "$PUSH_REMOTE" "HEAD:$BRANCH" \
+        || echo "[terminals] final push to $PUSH_REMOTE failed (non-fatal; local branch holds the work)" >&2
+    fi
+    bd update "$ROOT" \
+      --set-metadata translate.terminal_handled="$OUTCOME" \
+      --status=closed \
+      --notes "terminals: CONVERGED. Port complete on branch ${BRANCH:-<local>} (${TARGET_LANG}/${TARGET_KIND}); all applicable gate rungs green + verdict=pass. Diff:
+${DIFF_STAT:-<none>}"
+    gc session nudge "$NOTIFY" "translate converged: root=$ROOT branch=${BRANCH:-<local>} — unit closed" >/dev/null 2>&1 || true
+    echo "[terminals] GREEN: root $ROOT closed."
+    ;;
+
+  capped-fail|blocked-needs-human|"")
+    # RED / BLOCKED (or an unreadable/absent outcome — treat as needs-human, never
+    # as a silent pass). Mark the unit BLOCKED, record the diff + failing gate
+    # output inline, and mail the mayor a DURABLE escalation. Do NOT close green.
+    EFFECTIVE="$OUTCOME"; [ -n "$EFFECTIVE" ] || EFFECTIVE="unknown-terminal"
+    [ -n "$BLOCKED_REASON" ] || BLOCKED_REASON="loop_outcome=$EFFECTIVE (no reason recorded)"
+    bd update "$ROOT" \
+      --set-metadata translate.terminal_handled="$EFFECTIVE" \
+      --status=blocked \
+      --notes "terminals: ${EFFECTIVE}. Reason: ${BLOCKED_REASON}. Signature: ${LAST_SIGNATURE:-<none>}. Branch ${BRANCH:-<local>} (${TARGET_LANG}/${TARGET_KIND}) at work_dir ${WORK_DIR:-<none>}. Diff:
+${DIFF_STAT:-<none>}
+
+Last failing gate output:
+${GATE_TAIL:-<none>}"
+    gc mail send gasvillage.mayor -s "BLOCKED: translate ${EFFECTIVE} — $ROOT [HIGH]" -m "$(cat <<EOF
+The translate ralph loop reached a NON-GREEN terminal and needs a human.
+
+  root/unit bead : $ROOT   (marked blocked)
+  outcome        : $EFFECTIVE
+  target         : ${TARGET_LANG:-?} / ${TARGET_KIND:-?}
+  branch         : ${BRANCH:-<local-only>}
+  base_branch    : ${BASE_BRANCH}
+  work_dir       : ${WORK_DIR:-<none>}
+  reason         : ${BLOCKED_REASON}
+  fail signature : ${LAST_SIGNATURE:-<none>}
+
+Diff (base..HEAD):
+${DIFF_STAT:-<none>}
+
+Last failing gate output:
+${GATE_TAIL:-<none>}
+
+The loop did NOT spin and did NOT auto-close the work. The branch holds the
+partial port for inspection. Resume by resolving the blocker and re-slinging
+translate on $ROOT, or close it if the port is being abandoned.
+EOF
+)"
+    gc session nudge "$NOTIFY" "translate ${EFFECTIVE}: root=$ROOT — unit BLOCKED, mayor mailed" >/dev/null 2>&1 || true
+    echo "[terminals] $EFFECTIVE: root $ROOT marked blocked; mayor mailed."
+    ;;
+
+  *)
+    # An UNEXPECTED outcome value — treat conservatively as needs-human rather
+    # than guessing green. Mark blocked + mail, same as the red path.
+    bd update "$ROOT" \
+      --set-metadata translate.terminal_handled="$OUTCOME" \
+      --status=blocked \
+      --notes "terminals: UNEXPECTED loop_outcome='$OUTCOME' on root $ROOT — escalating to human. Signature: ${LAST_SIGNATURE:-<none>}. Diff:
+${DIFF_STAT:-<none>}"
+    gc mail send gasvillage.mayor -s "BLOCKED: translate unexpected terminal '$OUTCOME' — $ROOT [HIGH]" -m "$(cat <<EOF
+translate terminals saw an unexpected translate.loop_outcome='$OUTCOME' on root
+$ROOT (branch ${BRANCH:-<local>}, work_dir ${WORK_DIR:-<none>}). Marked blocked
+rather than guessing a disposition. Investigate the gate/loop state.
+
+Diff (base..HEAD):
+${DIFF_STAT:-<none>}
+EOF
+)"
+    gc session nudge "$NOTIFY" "translate unexpected terminal '$OUTCOME': root=$ROOT — unit BLOCKED" >/dev/null 2>&1 || true
+    echo "[terminals] UNEXPECTED outcome '$OUTCOME': root $ROOT marked blocked; mayor mailed." >&2
+    ;;
+esac
+
+# 4. Close THIS step pass (the terminal was HANDLED, whatever the work outcome —
+#    never propagate red into this control step) and drain the pool slot.
+bd update "$GC_BEAD_ID" --set-metadata gc.outcome=pass --status=closed \
+  --notes "terminals: handled outcome=${OUTCOME:-unknown} for root $ROOT; draining."
+gc runtime drain-ack
+exit 0
+```
+
+Exit criteria: the loop's terminal outcome was read off the root bead and handled
+DURABLY — a `converged` run closed the unit bead (final push idempotent when a
+remote is set); a `capped-fail` / `blocked-needs-human` / unreadable run marked the
+unit bead blocked, recorded the last diff + failing gate output inline, and mailed
+the mayor a permanent escalation. A best-effort notify nudge fired on the
+transition. This control step closed pass and the pool slot drained. The loop never
+spun and never auto-closed a red run.
 '''
