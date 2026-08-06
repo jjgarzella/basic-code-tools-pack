@@ -123,22 +123,109 @@ default = ""
 description = "Terminal-transition nudge target. Empty => resolve to gasvillage.mayor at runtime."
 default = ""
 
-# --- load-context: defensive seed read + resolve lang/kind (fleshed out by the load-context bead) ---
+# --- load-context: defensive seed read + resolve lang/kind ---
 [[steps]]
 id = "load-context"
 title = "Load context: defensive seed read + resolve source_lang/target_kind"
 description = """
-[STUB — fleshed out by its own bead.]
+Establish WHAT to translate by reading the seed bead DEFENSIVELY, then resolve
+the `auto` inputs (source_lang, target_kind) to concrete values and record them
+on the root bead so every downstream step reads a settled context. A target-only
+seed is enough to proceed; ESCALATE only when there is genuinely no target
+anywhere.
 
-Derive the seed bead from {{convoy_id}} and read it DEFENSIVELY: a target-only
-seed is enough to proceed. Resolve source_lang ({{source_lang}}) and
-target_kind ({{target_kind}}) — `auto` target_kind becomes proof for a proof
-assistant, else code — and record them on the root bead for downstream steps.
-Escalate ONLY if there is genuinely no target anywhere (neither in the seed nor
-in {{target_repo}}); never invent scope the seed does not state.
+Trust the seed for the substantive "what", but require almost nothing of it:
+naming a target is sufficient. Optional detail SHARPENS the port when present and
+is silently skipped when absent — golden input/output examples, a "translate the
+statement/signature verbatim" directive, and a source-ref pin (exact
+commit/tag/path of the source to port from). Never invent scope the seed does not
+state.
 
-Exit criteria: source_lang + target_kind resolved and recorded on the root
-bead; the target is known.
+**1. Re-derive the root/seed bead and read it:**
+```bash
+CONVOY_STATUS=$(gc convoy status {{convoy_id}} --json)
+ROOT_BEAD_ID=$(printf '%s' "$CONVOY_STATUS" | jq -r 'if (.children | length) == 1 then .children[0].id else empty end')
+[ -z "$ROOT_BEAD_ID" ] && { echo "load-context: need exactly one tracked seed bead in convoy {{convoy_id}}" >&2; exit 1; }
+SEED_JSON=$(bd show "$ROOT_BEAD_ID" --json)
+printf '%s' "$SEED_JSON" | jq -r '.[0] | .title, .description'
+```
+Read the seed and note, in priority order: the **target** (the target
+language/kind and the repo or area the translation lands in), then any OPTIONAL
+sharpeners (golden I/O, a verbatim-statement directive, a source-ref pin).
+
+**2. Establish the TARGET — the one hard requirement:**
+Decide the target from what you just read. A target is present when the seed
+names a language/repo/area to port INTO, OR the vars supply one (`{{target_lang}}`
++ `{{target_repo}}`). The seed WINS when it names a target; otherwise fall back to
+the vars. Do NOT fabricate a target.
+```bash
+TARGET_REPO="{{target_repo}}"      # var fallback
+TARGET_LANG="{{target_lang}}"      # var fallback
+# If the seed names a target (in its body, or a gc.target_* metadata hint),
+# OVERRIDE these with what the seed states — read step 1, decide, then set:
+#   TARGET_REPO=<what the seed names, else keep the var>
+#   TARGET_LANG=<what the seed names, else keep the var>
+if [ -z "$TARGET_REPO" ] && [ -z "$TARGET_LANG" ]; then
+  echo "load-context: NO TARGET in seed or vars -> ESCALATE (see below)" >&2
+fi
+```
+Neither seed nor vars naming a target is the ONLY escalation condition. A
+target-only seed with no other detail proceeds normally.
+
+**3. Resolve source_lang (`{{source_lang}}` = auto -> detect):**
+If `{{source_lang}}` is anything but `auto`, use it verbatim. On `auto`, DETECT
+the source language from the source the seed points at — source-ref file
+extensions / build files (e.g. `*.py`->python, `*.rs`->rust, `*.lean`->lean4,
+`*.v`->coq, `*.hs`/`cabal`->haskell). If the seed pins no inspectable source,
+record `unknown` and let plan-translation pin it once the workspace exists — do
+NOT escalate for a missing source_lang.
+```bash
+SRC_LANG="{{source_lang}}"
+# On auto: set SRC_LANG to the language you detect from the seed's source-ref,
+# or "unknown" when the seed pins no source to inspect.
+[ "$SRC_LANG" = "auto" ] && SRC_LANG="unknown"   # replace with the detected language
+```
+
+**4. Resolve target_kind (`{{target_kind}}` = auto -> code|proof):**
+If `{{target_kind}}` is `code` or `proof`, use it. On `auto`, resolve to `proof`
+when the resolved target language is a proof assistant, else `code`:
+```bash
+KIND="{{target_kind}}"
+if [ "$KIND" = "auto" ]; then
+  case "$(printf '%s' "$TARGET_LANG" | tr 'A-Z' 'a-z')" in
+    lean*|coq|isabelle*|agda) KIND="proof" ;;
+    *)                        KIND="code"  ;;
+  esac
+fi
+```
+
+**5. Record the resolved context on the root bead (downstream reads it):**
+workspace-setup, study-target-idiom, and plan-translation each re-derive the root
+bead from {{convoy_id}} and read these `gc.*` values, so the `auto` inputs are
+settled to concrete values exactly once — here.
+```bash
+bd update "$ROOT_BEAD_ID" --set-metadata gc.target_repo="$TARGET_REPO" --set-metadata gc.target_lang="$TARGET_LANG" --set-metadata gc.source_lang="$SRC_LANG" --set-metadata gc.target_kind="$KIND" --notes "load-context: target=$TARGET_LANG @ $TARGET_REPO; source_lang=$SRC_LANG; target_kind=$KIND. Seed read defensively; sharpeners present: <golden-io|verbatim|source-ref, or none>."
+```
+
+**ESCALATE (only when step 2 found no target anywhere):** do NOT guess a target.
+Mail the mayor and stop; a fresh worker resumes once the seed names a target.
+```bash
+NOTIFY="{{notify_target}}"; [ -z "$NOTIFY" ] && NOTIFY="gasvillage.mayor"
+gc mail send mayor/ -s "ESCALATION: translate load-context — no target [HIGH]" -m "$(cat <<EOF
+Seed bead $ROOT_BEAD_ID (convoy {{convoy_id}}) names no target, and the
+target_repo/target_lang vars are empty. A translate run needs at minimum a
+target language + repo. Add one to the seed, or re-sling with target_repo /
+target_lang set.
+EOF
+)"
+bd update "$ROOT_BEAD_ID" --status=escalated
+exit 1
+```
+
+Exit criteria: the target is known (from the seed or the vars); source_lang and
+target_kind are resolved (`auto` -> concrete) and recorded as `gc.source_lang` /
+`gc.target_kind` (plus `gc.target_repo` / `gc.target_lang`) on the root bead for
+downstream steps.
 """
 
 # --- workspace-setup: external target worktree + install check-glue (fleshed out by the workspace-setup bead) ---
