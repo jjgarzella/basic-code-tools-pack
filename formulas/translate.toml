@@ -1,0 +1,218 @@
+description = """
+General-purpose code+proof translation formula (basic-code-tools pack).
+
+Ports a source language/version to a target language/version under a ralph
+loop: persistent state lives in beads + git, and each loop iteration runs in a
+FRESH worker context. Executable code and machine-checked proofs travel the
+same loop — Curry–Howard: a proof elaborating and a program compiling are the
+same event. Naming a target is enough to start; everything substantive about
+WHAT to translate is read from the seed bead at runtime (see "Seed bead"
+below).
+
+## Step DAG
+
+    load-context -> workspace-setup -> study-target-idiom -> plan-translation
+                 -> translate-loop (ralph [steps.check]) -> workflow-finalize
+
+load-context and study-target-idiom both feed plan-translation. The loop body
+is a fresh pool-dispatched worker per iteration; the acceptance gate
+(formulas/lib/translate-gate.sh) runs after each iteration and decides
+converge / iterate / blocked.
+
+## Variables
+
+| Variable | Source | Description |
+|----------|--------|-------------|
+| convoy_id | runtime | Input convoy tracking the single seed bead. |
+| target_lang | caller | REQUIRED. Target language/version to port to (e.g. `rust`, `lean4`). |
+| source_lang | caller | Source language/version. `auto` = detect from the source in the seed. |
+| target_kind | caller | `code` or `proof`. `auto` (default) resolves to `proof` when the target is a proof assistant, else `code` (see "Kind"). |
+| target_repo | caller | REQUIRED. The target repository the translation lands in (path or URL). |
+| base_branch | caller | Branch the change is cut from and measured against (default `main`). |
+| push_remote | caller | Remote to push the target branch to. Empty = local-only branch (no push). |
+| notify_target | caller | Terminal-transition nudge target. Empty = resolve to `gasvillage.mayor` at runtime. |
+
+`max_attempts` is NOT a variable — the ralph loop caps at a LITERAL integer
+(30). The compiler parses `max_attempts` as an int before variable
+substitution, so it cannot be templated; a variant needing a different cap
+sets its own literal.
+
+## Rig formula_vars (per target rig, overridable per-sling)
+
+These describe HOW to build/run/check the target. They are supplied by the
+target rig's `[rigs.formula_vars]` (not declared here), read by the loop body
+and the acceptance gate. An empty command means "skip that rung".
+
+| formula_var | Meaning |
+|-------------|---------|
+| build_command | Build/compile the target. |
+| run_command | Run the built target (used when differential execution needs a full run). |
+| test_command | Run the target test suite (ported tests + the persisted differential/instantiation tests). |
+| typecheck_command | Type-check / elaborate. For proofs this is the elaboration command (e.g. `lake build`). Rung 1 prefers this over build_command. |
+| lint_command | Linter (style rung). |
+| format_command | Formatter in check mode (style rung). |
+| entry_point | How to invoke the unit for differential execution. Empty = the loop body writes a wrapper. |
+
+## Seed bead (NOT vars — read at runtime)
+
+The substantive "what" lives in the SEED bead, read at runtime, NOT in vars. A
+LIGHT seed suffices: naming a target is enough to proceed. Optional detail
+sharpens the port but is never required:
+
+  - golden input/output examples the translation must reproduce;
+  - "translate the statement/signature verbatim" (no restatement);
+  - a source-ref pin (exact commit/tag of the source to port from).
+
+Hard contract: `load-context` MUST be DEFENSIVE — proceed on a target-only
+seed, and escalate ONLY if there is genuinely no target anywhere (neither in
+the seed nor in `target_repo`). Do not invent scope the seed does not state.
+
+## Kind — one unified loop, two rung profiles
+
+`target_kind = auto` resolves to `proof` when the target is a proof assistant
+(Lean, Coq, Isabelle, ...) and to `code` otherwise; override explicitly when
+needed. Both kinds run the SAME loop; only the acceptance rungs differ:
+
+  - code: the target compiles; differential execution (source vs target over
+    representative + edge inputs) yields identical outputs, persisted as a real
+    target unit-test suite.
+  - proof: the target elaborates with no `sorry`/`admit` and no new axioms
+    beyond the source; theorems are instantiated at concrete/edge cases as
+    committed `example`/`#guard` check-lemmas that must elaborate; where the
+    source is executable, its evaluations are compared differentially.
+
+Fidelity is gated in BOTH kinds: the target signature/statement must correspond
+to the source — same public API for code, same theorem statements (no
+weakening, no extra hypotheses) for proofs. Cross-kind "formalization"
+(code->proof, prose->proof) is OUT of scope for v1.
+
+STATUS: skeleton. The step bodies below are marked [STUB] — they state intent,
+not runnable instructions. Each is fleshed out by its own bead before this
+formula is relied on end-to-end.
+"""
+formula = "translate"
+
+[requires]
+formula_compiler = ">=2.0.0"
+
+[vars.target_lang]
+description = "Target language/version to port to (e.g. rust, lean4)."
+required = true
+
+[vars.source_lang]
+description = "Source language/version. `auto` = detect from the source referenced by the seed bead."
+default = "auto"
+
+[vars.target_kind]
+description = "code | proof. `auto` resolves to proof for proof assistants (Lean/Coq/Isabelle), else code."
+default = "auto"
+
+[vars.target_repo]
+description = "Target repository the translation lands in (path or URL)."
+required = true
+
+[vars.base_branch]
+description = "Branch the change is cut from and measured against."
+default = "main"
+
+[vars.push_remote]
+description = "Remote to push the target branch to. Empty => local-only branch (no push)."
+default = ""
+
+[vars.notify_target]
+description = "Terminal-transition nudge target. Empty => resolve to gasvillage.mayor at runtime."
+default = ""
+
+# --- load-context: defensive seed read + resolve lang/kind (fleshed out by the load-context bead) ---
+[[steps]]
+id = "load-context"
+title = "Load context: defensive seed read + resolve source_lang/target_kind"
+description = """
+[STUB — fleshed out by its own bead.]
+
+Derive the seed bead from {{convoy_id}} and read it DEFENSIVELY: a target-only
+seed is enough to proceed. Resolve source_lang ({{source_lang}}) and
+target_kind ({{target_kind}}) — `auto` target_kind becomes proof for a proof
+assistant, else code — and record them on the root bead for downstream steps.
+Escalate ONLY if there is genuinely no target anywhere (neither in the seed nor
+in {{target_repo}}); never invent scope the seed does not state.
+
+Exit criteria: source_lang + target_kind resolved and recorded on the root
+bead; the target is known.
+"""
+
+# --- workspace-setup: external target worktree + install check-glue (fleshed out by the workspace-setup bead) ---
+[[steps]]
+id = "workspace-setup"
+title = "Set up the external target worktree + install the acceptance gate"
+needs = ["load-context"]
+description = """
+[STUB — fleshed out by its own bead.]
+
+Create the EXTERNAL git worktree for {{target_repo}} on a branch cut from
+{{base_branch}} (the target repo lives outside the city/store path — the ralph
+exec check accepts an external work_dir), install formulas/lib/translate-gate.sh
+into work_dir so the relative exec check resolves there, stamp the resolved rig
+formula_vars (build/run/test/typecheck/lint/format/entry_point) and config onto
+the root bead, and record work_dir on the root so the ralph control bead
+inherits it.
+
+Exit criteria: external target worktree ready on a clean branch off
+{{base_branch}}, translate-gate.sh installed in work_dir, config + work_dir
+recorded on the root bead.
+"""
+
+# --- study-target-idiom: durable STYLE guide (fleshed out by the study-target-idiom bead) ---
+[[steps]]
+id = "study-target-idiom"
+title = "Study target idiom -> durable STYLE guide"
+needs = ["workspace-setup"]
+description = """
+[STUB — fleshed out by its own bead.]
+
+Gather target idiom in priority order: (1) target repo convention docs/configs
+(AGENTS.md, CLAUDE.md, CONTRIBUTING, .editorconfig, formatter/linter configs)
+and existing target code; (2) a source->target paradigm-shift note; (3) a
+language idiom baseline (naming, error handling). Emit a durable STYLE guide on
+the root bead and STYLE.md in the worktree, read each iteration.
+
+Exit criteria: STYLE guide recorded on the root bead and written to STYLE.md in
+work_dir.
+"""
+
+# --- plan-translation: PORT_PLAN on the root bead (fleshed out by the plan-translation bead) ---
+[[steps]]
+id = "plan-translation"
+title = "Plan the translation -> PORT_PLAN on the root bead"
+needs = ["load-context", "study-target-idiom"]
+description = """
+[STUB — fleshed out by its own bead.]
+
+Using the loaded context and the STYLE guide, produce a PORT_PLAN on the root
+bead: the units to translate, their order, the fidelity contract (public
+API/theorem statements to preserve), and the differential/instantiation test
+strategy. The loop body reads PORT_PLAN + STYLE + PROGRESS each iteration.
+
+Exit criteria: PORT_PLAN recorded on the root bead.
+"""
+
+# --- translate-loop: ralph [steps.check] over the translation body (fleshed out by the ralph-loop bead) ---
+[[steps]]
+id = "translate-loop"
+title = "Translate loop: ralph [steps.check] = translate-gate.sh (max_attempts literal 30)"
+needs = ["plan-translation"]
+description = """
+[STUB — fleshed out by its own bead (ralph-loop): adds the [steps.check]
+wiring (max_attempts = 30 literal, exec check = translate-gate.sh) and the
+loop-body children.]
+
+The ralph loop. Each iteration a FRESH pool-dispatched worker reads PORT_PLAN +
+PROGRESS + STYLE from the root bead, advances the translation on the target
+worktree, authors the differential/instantiation tests, records progress +
+a per-attempt judgment verdict on the beads, and commits. After the body
+closes, the controller runs translate-gate.sh under work_dir: exit 0 =
+converged/blocked terminal, exit 1 = iterate (bounded by the literal cap).
+
+Exit criteria: the loop converges (all applicable rungs green) or reaches a
+clean terminal (blocked / capped) — never spins, never auto-closes red.
+"""
