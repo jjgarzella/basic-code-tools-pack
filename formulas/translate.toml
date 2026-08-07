@@ -90,10 +90,6 @@ Fidelity is gated in BOTH kinds: the target signature/statement must correspond
 to the source — same public API for code, same theorem statements (no
 weakening, no extra hypotheses) for proofs. Cross-kind "formalization"
 (code->proof, prose->proof) is OUT of scope for v1.
-
-STATUS: skeleton. The step bodies below are marked [STUB] — they state intent,
-not runnable instructions. Each is fleshed out by its own bead before this
-formula is relied on end-to-end.
 """
 formula = "translate"
 
