@@ -98,6 +98,21 @@ GATE_OUTPUT_CAP=4000              # bytes of failing output persisted on termina
 # common code stubs. Overridable via translate.forbidden_pattern.
 DEFAULT_FORBIDDEN='\bsorry\b|\badmit\b|\bsorryAx\b|unimplemented!\(|todo!\(|panic\(([^)]*)"?not[[:space:]]+implemented|TODO:[[:space:]]*implement'
 
+# --- PATH normalization -----------------------------------------------------
+# The gate runs rung commands via `bash -c`, but the controller may invoke it
+# with a minimal PATH that lacks the user's tool managers (juliaup, rustup,
+# pyenv, ...). A bare `julia`/`cargo`/... in a rung command then dies with
+# "command not found" (exit 127) even though it resolves fine in the user's
+# shell — which silently reds every rung. Recover the login shell's PATH (it
+# sources the user's profile) and prepend it, so rung commands see the same
+# tools the user does. Best-effort: an unavailable login shell never fails us,
+# and the gate's own bd/gc/jq stay reachable via the appended original PATH.
+LOGIN_PATH=$(bash -lc 'printf %s "$PATH"' 2>/dev/null || true)
+if [ -n "$LOGIN_PATH" ] && [ "$LOGIN_PATH" != "$PATH" ]; then
+  PATH="$LOGIN_PATH:$PATH"
+  export PATH
+fi
+
 # --- helpers ----------------------------------------------------------------
 # Strip any non-JSON prefix (e.g. bd's "warning: ..." on stdout) so jq parses.
 json_payload() { awk 'found || /^[[:space:]]*[[{]/{ found=1; print }'; }
@@ -154,8 +169,11 @@ done
 
 # --- resolve max_attempts for the cap-notify (env first, then control bead) --
 MAX_ATTEMPTS="${GC_MAX_ITERATIONS:-}"
+# Treat a non-positive value (e.g. a stray GC_MAX_ITERATIONS=0 handed in by the
+# runtime) as UNSET: a 0/negative cap would fail-terminal the loop on attempt 1.
+# Fall back to the ralph bead's gc.max_attempts, then to the literal default.
 case "$MAX_ATTEMPTS" in
-  ''|*[!0-9]*)
+  ''|*[!0-9]*|0)
     MAX_ATTEMPTS=$(bd list --all --json --limit=0 2>/dev/null | json_payload |
       jq -r --arg root "$ROOT" '
         [ .[] | select(.metadata["gc.root_bead_id"] == $root)
@@ -165,8 +183,13 @@ case "$MAX_ATTEMPTS" in
     ;;
 esac
 case "$MAX_ATTEMPTS" in
-  ''|*[!0-9]*) MAX_ATTEMPTS="$DEFAULT_MAX_ATTEMPTS" ;;
+  ''|*[!0-9]*|0) MAX_ATTEMPTS="$DEFAULT_MAX_ATTEMPTS" ;;
 esac
+# Final floor: any residual non-positive/degenerate cap (00, -1, ...) is invalid
+# for a loop and must not fail-terminal attempt 1; fall back to the default.
+if ! [ "$MAX_ATTEMPTS" -ge 1 ] 2>/dev/null; then
+  MAX_ATTEMPTS="$DEFAULT_MAX_ATTEMPTS"
+fi
 
 # --- load config off the root ------------------------------------------------
 TARGET_KIND=$(bead_meta "$ROOT" "translate.target_kind"); [ -n "$TARGET_KIND" ] || TARGET_KIND="code"
