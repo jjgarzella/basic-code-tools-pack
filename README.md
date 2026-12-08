@@ -24,6 +24,8 @@ README.md                        # this file
 formulas/translate.toml          # the translate formula (graph.v2)
 formulas/lib/translate-gate.sh   # the acceptance-gate check-glue ([steps.check])
 formulas/reimplement.toml        # the reimplement formula (graph.v2)
+formulas/scope-implement-integrate.toml # scope, dispatch and integrate an implementation
+formulas/lib/compose-work.py      # shared child-workflow and integration helper
 formulas/lib/reimplement-gate.py # exact-head benchmark receipt check
 assets/                          # skeleton templates installed into the work_dir
   STYLE.md                       #   idiom guide skeleton (study-target-idiom)
@@ -215,6 +217,17 @@ specification, external contract and reference timings for an independent
 first implementation. The next stage audits reference internals to find
 techniques worth trying. The optimization check allows four measured attempts.
 
+### Implementation routes
+
+After freezing the protocol, `reimplement` scopes the first candidate for a
+single polecat, a parallel convoy, or one or more independently scoped
+coordinator units. These routes all sling reviewed work. A solo polecat is a
+one-member convoy, so it uses the same receipt and review checks as a parallel
+convoy. When each unit needs its own mathematical scope, use
+`scope-implement-integrate` as the child formula on a one-assignment convoy.
+The final combined candidate is checked again before the reference audit or
+benchmark runs.
+
 ### Protocol and receipts
 
 The baseline step records `protocol.md`, raw baseline data, `protocol.json`,
@@ -283,3 +296,79 @@ blueprint in `report.md`. Publish that Markdown through the local report
 viewer where available. The report and exact-head review support the
 project's normal decision on delivery. Failed or unverified correctness and
 pending required independent review leave the source open for disposition.
+
+
+## The `scope-implement-integrate` formula
+
+The formula is callable on an assignment from any qualified coordinator in
+the rig, including a mathcat.
+
+```sh
+gc sling <rig>/mathcats.mathcat <scope-seed> --on scope-implement-integrate \
+  --var target_repo=/absolute/local/git/repo \
+  --var test_command='cargo test --workspace'
+```
+
+Supply `test_command` through the rig or per invocation. Workers need Git and
+Python 3.9+. Import the Gas Village convoy wrapper and its implementation and
+review formulas into the same rig. The Git repository must be available at
+the same absolute local path to the coordinator and leaf workers. `base_branch`
+defaults to `main`, `push_remote` to `origin`, and `review_worker_target` to
+`gasvillage.polecat`. A parent can pass an exact full `base_commit`. The helper
+pins a private local base branch for the leaves. Workers only publish their
+review branches.
+
+The scoping step files same-rig implementation beads with stable unit IDs,
+explicit file ownership, acceptance checks, and blocker edges. Put the work
+beads in a dedicated owned convoy. Treat an epic as a planning container.
+Several mathcat-led scopes can run in parallel when `reimplement` gives each
+an independent interface and its own assignment convoy. Each such scope
+delegates to a polecat implementation convoy.
+
+The dispatcher saves a JSON plan and its path on the workflow root. Each
+convoy ID must be distinct and target a worker in this rig. This example
+shows the two kinds of launch available to `reimplement`. A
+`scope-implement-integrate` plan uses the first kind.
+
+```json
+{
+  "launches": [
+    {"convoy": "rig-implementation", "formula": "mol-polecat-implement-convoy", "target": "rig/gasvillage.polecat"},
+    {"convoy": "rig-scoped-unit", "formula": "scope-implement-integrate", "target": "rig/mathcats.mathcat"}
+  ]
+}
+```
+
+For worker instructions referring to the helper by its pack-relative path,
+resolve it from the active workflow root:
+
+```sh
+step=$(gc hook current --id-only)
+root=$(gc bd show "$step" --json | jq -er '.[0].metadata["gc.root_bead_id"]')
+source=$(gc bd show "$root" --json | jq -er '.[0].metadata["gc.formula_source"]')
+helper="$(dirname "$source")/lib/compose-work.py"
+```
+
+Store the plan under the city's `.gc/receipts/composition/<workflow-root>` so
+it survives workflow finalization. The helper seals the plan and convoy
+membership at dispatch and
+recovers an already-launched workflow only when its pinned inputs and route
+match. It makes the downstream integration bead depend on those exact
+workflow roots before closing dispatch, allowing the dispatch worker to
+release its seat.
+
+On success the convoy wrapper's `gc.implementation_convoy.result.v1`
+metadata must mark this convoy ready and cover every tracked member exactly
+once, with the reviewed base, branch, commit and passing checks and review. Integration checks those branch tips again. A scoped
+unit exposes `composition.result` on its closed passing root with
+`base_commit`, `commit`, `branch`, `worktree`, `test_command`, and passing
+`test_status`.
+This local branch stays pinned for the caller. The integration step runs the
+test command on the exact combined commit. Failed, missing, or stale child
+results and Git conflicts block candidate adoption. A failing standalone
+scope records an explicit terminal failure for its parent.
+
+The tested commit is a handoff to the assigned coordinator. The project's
+delivery policy governs merging into its current target. A coordinator with
+merge authority must integrate against the current target branch and check
+the exact result before publishing it.

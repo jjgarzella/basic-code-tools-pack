@@ -18,6 +18,14 @@ required = true
 description = "Branch used to cut the candidate worktree."
 default = "main"
 
+[vars.push_remote]
+description = "Git remote where implementation leaves publish reviewed feature branches."
+default = "origin"
+
+[vars.test_command]
+description = "Rig or caller correctness checks for the integrated first candidate."
+default = ""
+
 [vars.worker_target]
 description = "Rig pool that prepares, implements and documents the candidate."
 default = "gasvillage.polecat"
@@ -139,23 +147,56 @@ comparison is unavailable, with the reason and remaining available coverage.
 """
 
 [[steps]]
-id = "initial-candidate"
-title = "Build and test an independent first candidate"
+id = "dispatch-candidate"
+title = "Choose and launch the first-candidate implementation"
 needs = ["baseline"]
 metadata = { "gc.run_target" = "{{worker_target}}" }
 description = """
-Use the algorithm specification, frozen contract and fixtures to implement a
-first candidate in the owned worktree. Choose its data representation,
-execution strategy and tuning independently. Reference internals can be
-consulted if they are needed, with the reason and source documented.
+Use the specification, frozen protocol and fixtures to scope the first
+candidate. Keep the work on the exact base pinned during setup. Choose a
+single polecat for a small unit, a parallel polecat convoy for independent
+pieces, or one or more scope-implement-integrate workflows with a mathcat
+or another coordinator when the units need their own scope. Record why.
+For mathcat-led scopes separate the units by interface and file ownership,
+leaving combined integration to this workflow. Encode dependencies inside
+each implementation convoy and keep each concurrently scoped unit independent.
 
-Commit the implementation and regression tests. Run correctness on the in-scope
-targets, preserve any failures or unsupported parts, and record the candidate
-commit and own-design rationale in initial-candidate.md in the artifact
-directory. Record the modes actually executed, exact commands, result and
-implementation author/session so a later reviewer can run independently.
-Close this milestone with the checked result and all unresolved issues.
-The optimization stage can fix initial correctness failures before timing.
+Pass the authors the algorithm contract, inputs, correctness cases, path
+ownership and acceptance checks. Preserve their freedom to choose data
+representation and execution strategy. Reference internals can be consulted
+if needed, with the reason and source documented. Publish the first design
+and its rationale before opening the reference audit.
+
+Create stable unit beads and dedicated executable convoys in this rig as
+described in scope-implement-integrate. Use one member in the polecat convoy
+for a solo implementation and one scope assignment in each mathcat-led
+convoy. Before dispatching, save the plan from the pack README in the city directory
+under .gc/receipts/composition/<workflow-root> and record its path on the workflow root as composition.plan.
+
+Run the pack's formulas/lib/compose-work.py with dispatch <plan>
+initial-candidate. It launches or recovers the workflows and attaches the
+native wait to initial-candidate before closing this dispatch step. Record
+actionable dispatch errors without passing the step. Once dispatch succeeds,
+run gc runtime drain-ack and exit so the child workflows can use this slot.
+"""
+
+[[steps]]
+id = "initial-candidate"
+title = "Integrate and test the independent first candidate"
+needs = ["dispatch-candidate"]
+metadata = { "gc.run_target" = "{{worker_target}}" }
+description = """
+Run the pack's formulas/lib/compose-work.py with integrate. It validates the
+exact child receipts, integrates in an owned worktree, runs correctness on
+the combined head, and adopts only that passing commit in the pinned
+reimplement worktree. A failed or unresolved candidate blocks this step and
+the downstream reference audit and measurements. Preserve the evidence and
+hand off actionable failures for correction.
+
+On success, record the adopted commit (composition.result), own-design
+rationale, implementation author or sessions, exact checks, child evidence
+and remaining obligations in initial-candidate.md in the reimplement artifact
+directory. Close this milestone with gc.outcome=pass.
 """
 
 [[steps]]

@@ -1,0 +1,95 @@
+formula = "scope-implement-integrate"
+description = "Scope an implementation, dispatch a reviewed convoy, and return a checked candidate."
+
+[requires]
+formula_compiler = ">=2.0.0"
+
+[vars.target_repo]
+description = "Absolute path to the shared local Git repository."
+required = true
+
+[vars.base_branch]
+description = "Starting branch when base_commit is unspecified."
+default = "main"
+
+[vars.base_commit]
+description = "Optional full object ID supplied by a parent workflow."
+default = ""
+
+[vars.push_remote]
+description = "Git remote where the implementation leaves publish feature branches."
+default = "origin"
+
+[vars.test_command]
+description = "Rig or caller command for correctness checks on the integrated candidate."
+default = ""
+
+[vars.review_worker_target]
+description = "Rig pool for the per-leaf independent reviews."
+default = "gasvillage.polecat"
+
+[[steps]]
+id = "scope"
+title = "Specify implementation units and correctness checks"
+description = """
+Read the single assignment bead tracked by input convoy {{convoy_id}}.
+Use the pack's formulas/lib/compose-work.py with pin to record the exact
+base and create a workflow-owned local ref. Scope that revision's inputs
+and outputs, interfaces, correctness cases, dependencies, file ownership, and expected check evidence. Preserve any frozen contract and
+fixtures supplied by a parent. The sling target coordinates this workflow and
+can be a mathcat or another agent.
+
+Save the written plan under .gc/receipts/composition/<workflow-root> in
+the city directory so finalization preserves it. Create
+one bead per implementation unit in the same rig, including when one unit
+fits the assignment. Use explicit blocking dependencies for prerequisites.
+Record the reviewed prerequisite branch and exact commit in implementation
+instructions when a dependent unit needs its code. Combine inseparable work
+or stage it in dependent units. Use an epic for planning when useful.
+
+Give each unit a stable key under the workflow root. Use a durable marker
+such as bead metadata composition.owner plus composition.unit, written at
+creation. On resume recover and verify those beads before creating any.
+Put all executable units in an owned convoy. Use the root ID in its name,
+record the convoy ID immediately, and recover the existing convoy by its name
+and exact members if interrupted. The convoy must be separate from the
+input convoy and its scope assignment.
+
+Write the launch plan for this convoy and record its absolute path on the
+workflow root as composition.plan. See the pack README for the schema.
+Close this step with gc.outcome=pass once the plan and convoy are durable.
+"""
+
+[[steps]]
+id = "dispatch"
+title = "Sling the implementation convoy and bind the integration wait"
+needs = ["scope"]
+description = """
+Read composition.plan from this workflow root. Run the executable
+formulas/lib/compose-work.py beside the current pack formula source with the
+arguments dispatch <plan> integrate. The helper pins the base, slings or
+recovers the exact convoy workflow, adds its root as a blocking dependency
+of the downstream integrate step, records the child ID, and closes this
+step. Retain any dispatch failure in the step notes. Never replace a live
+workflow to retry. After dispatch succeeds, run gc runtime drain-ack and
+exit. Gas City routes the integrate step once the child settles.
+"""
+
+[[steps]]
+id = "integrate"
+title = "Integrate reviewed commits and check the exact candidate"
+needs = ["dispatch"]
+description = """
+Read the scope and run the executable formulas/lib/compose-work.py beside
+the current pack formula source with the argument integrate. This checks
+the child terminal state, exact reviewed item commits, and base, integrates
+only in the workflow worktree, runs test_command, and records the candidate
+receipt as composition.result. A failed child or unresolved integration
+cannot produce a passing result. Preserve conflict evidence and return
+the failed receipt to the coordinator if correction is needed.
+
+For a passing result record the exact candidate receipt, checks, and any
+remaining obligations in the step notes and close with gc.outcome=pass.
+The result is an integration branch for the caller. Main and other shared
+target branches are the top-level project's coordinator's responsibility.
+"""
