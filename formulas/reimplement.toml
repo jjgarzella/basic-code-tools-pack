@@ -1,0 +1,315 @@
+formula = "reimplement"
+description = """
+Implement a known algorithm behind the same mathematical contract, then measure
+it against a pinned implementation of that same algorithm on the same physical
+device. The implementation can use different representations, scheduling and
+optimization techniques. Preserve the evidence, catalog reusable techniques,
+and deliver a reproducible report regardless of the performance result.
+"""
+
+[requires]
+formula_compiler = ">=2.0.0"
+
+[vars.target_repo]
+description = "Absolute path to the local Git repository receiving the implementation."
+required = true
+
+[vars.base_branch]
+description = "Branch used to cut the candidate worktree."
+default = "main"
+
+[vars.worker_target]
+description = "Rig pool that prepares, implements and documents the candidate."
+default = "gasvillage.polecat"
+
+[vars.review_worker_target]
+description = "Rig pool for an independent exact-head reviewer."
+default = "gasvillage.polecat"
+
+[[steps]]
+id = "setup"
+title = "Bind the seed, candidate worktree and acceptance gate"
+metadata = { "gc.run_target" = "{{worker_target}}" }
+description = '''
+Read the one seed bead tracked by convoy {{convoy_id}}. Confirm that it names
+the algorithm and target feature. Its scope and the eventual frozen protocol
+define the work. Derive runtime paths from the materialized workflow root, the
+trusted pack provenance and the local target repository recorded in its vars.
+Create or reuse only the worktree owned by this workflow.
+
+Run this setup in Bash after checking the seed. Keep the worktree until the
+coordinator has the review and report.
+
+```bash
+set -euo pipefail
+step="${GC_BEAD_ID:-$(gc hook current --id-only)}"
+test -n "$step"
+root=$(gc bd show "$step" --json | jq -er '.[0].metadata["gc.root_bead_id"]')
+[[ "$root" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+root_json=$(gc bd show "$root" --json)
+meta() { jq -r --arg key "$1" '.[0].metadata[$key] // empty' <<<"$root_json"; }
+
+repo=$(meta gc.var.target_repo)
+base_branch=$(meta gc.var.base_branch)
+base_branch=${base_branch:-main}
+[[ "$repo" = /* ]]
+base_commit=$(meta reimplement.base_commit)
+if [ -z "$base_commit" ]; then
+  base_commit=$(git -C "$repo" rev-parse --verify "refs/heads/$base_branch^{commit}")
+fi
+branch="reimplement/$root"
+city=$(cd "${GC_CITY_PATH:-${GC_CITY:?missing city root}}" && pwd -P)
+owned_root="$city/.gc/worktrees/reimplement"
+worktree="$owned_root/$root"
+artifacts="$city/.gc/molecules/$root/reimplement"
+formula_path=$(meta gc.formula_source)
+[[ "$formula_path" = /* && -f "$formula_path" ]]
+formula_path=$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve(strict=True))' "$formula_path")
+gate="$(dirname "$formula_path")/lib/reimplement-gate.py"
+test -x "$gate"
+
+mkdir -p "$owned_root" "$artifacts"
+common_dir=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)
+if [ -e "$worktree" ]; then
+  test "$(git -C "$worktree" rev-parse --show-toplevel)" = "$worktree"
+  test "$(git -C "$worktree" rev-parse --path-format=absolute --git-common-dir)" = "$common_dir"
+  test "$(git -C "$worktree" symbolic-ref --short HEAD)" = "$branch"
+  git -C "$worktree" merge-base --is-ancestor "$base_commit" HEAD
+else
+  git -C "$repo" worktree add -b "$branch" "$worktree" "$base_commit"
+fi
+
+control=$(gc bd list --all --include-ephemeral --limit 0 --json \
+  --metadata-field "gc.root_bead_id=$root" --metadata-field gc.kind=ralph |
+  jq -er 'if length == 1 then .[0].id else error("expected one optimization control") end')
+gc bd update "$control" --set-metadata "gc.check_path=$gate" \
+  --set-metadata "gc.work_dir=$worktree"
+gc bd update "$root" --set-metadata "reimplement.base_commit=$base_commit" \
+  --set-metadata "reimplement.worktree=$worktree" --set-metadata "reimplement.branch=$branch" \
+  --set-metadata "reimplement.artifacts=$artifacts" --set-metadata "reimplement.gate=$gate"
+gc bd update "$step" --set-metadata gc.outcome=pass --status=closed
+```
+
+Later steps resolve the root via their own gc.root_bead_id. Read the paths
+from the root and persist the evidence outside the candidate checkout. Close
+each finished step with its outcome and the paths or commits it produced.
+Use gc hook current --id-only to obtain the claimed step in a worker session.
+The workflow finalizer owns workflow and source status.
+'''
+
+[[steps]]
+id = "baseline"
+title = "Pin the contract, fixtures and same-device reference"
+needs = ["setup"]
+metadata = { "gc.run_target" = "{{worker_target}}" }
+description = """
+Identify the exact algorithm, mathematical problem, input domain, numeric
+semantics, precision and output guarantee. Use the published algorithm or
+specification as the design reference. Find strong implementations of the
+same algorithm and pin one runnable revision per comparison workload and
+device. Record build flags, license and artifacts. Keep reference code and
+outputs outside the candidate tree unless their use there is authorized.
+
+Design deterministic representative, edge and holdout correctness cases.
+Choose independent oracles, invariants or justified tolerances where
+appropriate. Reuse source tests or fixtures where permissions allow and keep
+the new tests as reproducible project tests. Pin performance inputs, seeds,
+workload ranges, metric and timing boundaries before the candidate is timed.
+Use the same physical device for reference and candidate, with matched
+precision, batch sizes, CPU thread counts and setup allowances. Record
+hardware identity, software versions and invocation options. Give each
+implementation equivalent tuning and warm-up. Synchronize accelerator work
+and separate setup, transfers and compilation where relevant from repeat
+steady-state timings. Save reference commands and raw observations.
+
+Treat CPU as an independent performance target whenever it is in scope.
+Compare CPU with CPU and each accelerator with the same physical accelerator.
+Record unavailable devices or references explicitly and continue with the
+correctness work and any available comparisons.
+
+Write protocol.md and protocol.json under the workflow's reimplement.artifacts
+path. Follow the receipt contract in the pack README. Use a slowdown margin
+agreed in the seed or three percent by default, with the inference method and
+test cases fixed up front. Record the SHA-256 of protocol.json as protocol.sha256
+in the same directory and in the baseline step notes. Later stages preserve
+this protocol. Publish its external contract and public benchmark evidence
+to the candidate author, including commands, without requiring them to follow
+the reference implementation's internals. Close this step pass even when a
+comparison is unavailable, with the reason and remaining available coverage.
+"""
+
+[[steps]]
+id = "initial-candidate"
+title = "Build and test an independent first candidate"
+needs = ["baseline"]
+metadata = { "gc.run_target" = "{{worker_target}}" }
+description = """
+Use the algorithm specification, frozen contract and fixtures to implement a
+first candidate in the owned worktree. Choose its data representation,
+execution strategy and tuning independently. Reference internals can be
+consulted if they are needed, with the reason and source documented.
+
+Commit the implementation and regression tests. Run correctness on the in-scope
+targets, preserve any failures or unsupported parts, and record the candidate
+commit and own-design rationale in initial-candidate.md in the artifact
+directory. Record the modes actually executed, exact commands, result and
+implementation author/session so a later reviewer can run independently.
+Close this milestone with the checked result and all unresolved issues.
+The optimization stage can fix initial correctness failures before timing.
+"""
+
+[[steps]]
+id = "inspect-reference"
+title = "Extract reusable techniques from the pinned implementation"
+needs = ["initial-candidate"]
+metadata = { "gc.run_target" = "{{worker_target}}" }
+description = """
+Read the pinned reference implementation after the first-candidate milestone.
+Find techniques that explain performance, including ones the candidate has
+not used. Cite exact source revisions and locations. Explain prerequisites,
+invariants, costs, and backend or workload limits. Identify ideas worth
+testing and preserve the reference credits. If source is inaccessible, use
+available public documentation and record which mechanisms remain unknown.
+Write reference-techniques.md in the workflow artifacts and close this step
+pass when the analysis or its documented limitations are ready.
+"""
+
+[[steps]]
+id = "optimize"
+title = "Profile and optimize against the fixed benchmark"
+needs = ["inspect-reference"]
+metadata = { "gc.run_target" = "{{worker_target}}" }
+description = """
+For this numbered attempt (gc.attempt on the current step), start from the
+latest committed candidate and prior attempt evidence. Fix correctness
+regressions before timing. Profile the agreed workloads and pursue a bounded
+set of implementation changes. Consider the reference audit alongside the
+candidate's own ideas. Keep changes that help and evidence for useful
+negative results. Preserve the algorithm and correctness contract.
+
+Re-run the pinned reference and candidate in paired trials on the same
+device for each comparable primary case. Keep raw results and the exact
+configuration, plus the uncertainty bounds for candidate cost divided by
+reference cost according to the frozen analysis method. Use reciprocal
+throughput when the metric is higher-is-better. Record case-level gaps and
+unavailable comparisons separately. Do not broaden a timing claim to devices
+or fixtures that could not be compared.
+
+Commit the exact candidate and test changes. Write attempt-N.json under
+reimplement.artifacts (N is gc.attempt) using the receipt contract in the pack
+README. Record author, commands, logs, profiles and bottlenecks in a sibling
+attempt-N.md. Persist failure or unavailable facts even if an attempt cannot
+run all checks. Close this step with gc.outcome=pass when evidence is ready.
+The executable gate decides whether more work is warranted. The gate's
+terminal result records a scientific disposition separately from workflow
+completion, so a capped run still reaches review and reporting.
+"""
+
+[steps.check]
+max_attempts = 4
+
+[steps.check.check]
+mode = "exec"
+path = "reimplement-gate.py"
+timeout = "30s"
+
+[[steps]]
+id = "verify"
+title = "Independently verify correctness and the performance disposition"
+needs = ["optimize"]
+metadata = { "gc.run_target" = "{{review_worker_target}}" }
+description = """
+Read the terminal decision.json, protocol, exact candidate and reference
+pins, notes, and raw evidence. If the check could not write a decision,
+recover what can be verified from the recorded attempt and mark the rest
+inconclusive. Prefer a fresh reviewer who did not author
+the measured candidate. Record the identities. If independence cannot be
+provided, record independent review pending and hand off the exact-head
+rerun recipe. Never treat the author's duplicate run as independent.
+
+Work in a separate reviewer-owned read-only checkout at the candidate commit.
+Rerun mandatory correctness and the decisive benchmark cases under the
+frozen protocol on the same physical devices. Verify the comparison
+semantics, uncertainty method and coverage. The gate's grade mode evaluates
+an independent receipt using the same classification. Review the raw
+measurements and inputs as well. Record correctness as pass, fail, or
+unverified and report reproduced, changed, or pending performance results
+per case. Missing hardware or unstable results remain inconclusive for the
+affected claims.
+
+Write review.md with the exact candidate commit, reviewed reference
+revisions, reviewer identity, commands, results, remaining obligations and
+handoff if needed. Inconclusive performance, required review still pending,
+or failed correctness must be visible to the report and delivery steps.
+Close this step pass once the review or its evidenced handoff is recorded.
+"""
+
+[[steps]]
+id = "capture-techniques"
+title = "Catalog implemented and reference-only techniques"
+needs = ["optimize"]
+metadata = { "gc.run_target" = "{{worker_target}}" }
+description = """
+Inventory the exact candidate and compare it with the pinned reference audit.
+Distinguish techniques used, attempted and dropped, and reference-only ideas.
+For each reusable technique record its mechanism, applicability, invariant,
+evidence and original source credit. Cross-reference the proof, data,
+implementation paths, technique-specific tradeoffs and related variants.
+
+Use the host's Trick Library query/capture workflow where available. Start
+the established local service with its documented startup path if needed.
+Search by mechanism, alternate names, and taxonomy before adding records.
+Reuse matching IDs, use compatible categories and tags, keep factual source
+provenance, and use the authorized agent-added mode for additions. Read back
+the resulting IDs and provenance. If service or authorized access is
+unavailable, preserve proposed entries and deduplication evidence so they
+can be completed on retry without duplicates.
+
+Write techniques.md with mappings from mechanisms to stable IDs or pending
+proposals. Close this step pass once the ledger and capture disposition are
+durable.
+"""
+
+[[steps]]
+id = "report"
+title = "Write the implementation blueprint and reproducible results"
+needs = ["verify", "capture-techniques"]
+metadata = { "gc.run_target" = "{{worker_target}}" }
+description = """
+Write report.md under the workflow artifacts as portable Markdown with any
+necessary mathematical notation. Include the algorithm and correctness
+contract, a per-backend blueprint, what optimization techniques apply and
+where, Trick Library IDs or pending proposals, and reference-only ideas.
+Explain the comparison protocol and per-case results with uncertainty.
+Preserve margins, unavailable paths, unsuccessful attempts, bottlenecks,
+the exact reviewed or pending commit, commands and links to raw data. State
+the independent reviewer findings and unresolved items so the coordinator can
+decide whether to proceed. A performance miss or inconclusive result still
+gets a report.
+
+Publish the same Markdown through the configured report-viewer workflow
+when available and authorized. Keep the Markdown artifact and its publication
+status otherwise. Close this step pass after recording the durable report
+path, viewer location if published, and pending obligations.
+"""
+
+[[steps]]
+id = "deliver"
+title = "Deliver the exact candidate and record the review disposition"
+needs = ["report"]
+metadata = { "gc.run_target" = "{{worker_target}}" }
+description = """
+Bind the handoff to the exact candidate commit, protocol, terminal receipt,
+independent review, technique ledger, and report. Report performance per
+workload and device and note a missed target or undecidable claim explicitly.
+A measured slowdown alone does not invalidate a correct implementation.
+
+Mark verified correctness and review readiness separately from performance.
+If correctness failed or required independent checks remain unverified,
+preserve the artifacts and record an actionable handoff with gc.outcome=fail
+on this final step, so workflow finalization leaves the source open. Otherwise
+close this step with gc.outcome=pass and the reviewed performance disposition.
+Leave the worktree and files available, and hand off the commit and report to
+the coordinator. Publishing a branch requires the existing project delivery
+authorization. The formula does not merge.
+"""

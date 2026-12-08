@@ -9,6 +9,10 @@ in beads + git, fresh worker context per iteration). Executable code and
 machine-checked proofs travel the same loop — Curry–Howard: a proof
 elaborating and a program compiling are the same event.
 
+`reimplement` implements the same algorithm behind the same contract and
+benchmarks it against a pinned implementation on the same physical device.
+The implementer can choose different optimization techniques.
+
 The pack defines no agents or named sessions. Import it alongside a
 role-providing pack (like `gasvillage`).
 
@@ -19,6 +23,8 @@ pack.toml                        # pack manifest (schema = 2)
 README.md                        # this file
 formulas/translate.toml          # the translate formula (graph.v2)
 formulas/lib/translate-gate.sh   # the acceptance-gate check-glue ([steps.check])
+formulas/reimplement.toml        # the reimplement formula (graph.v2)
+formulas/lib/reimplement-gate.py # exact-head benchmark receipt check
 assets/                          # skeleton templates installed into the work_dir
   STYLE.md                       #   idiom guide skeleton (study-target-idiom)
   PORT_PLAN.md                   #   plan skeleton (plan-translation)
@@ -182,3 +188,98 @@ gc formula show translate
 gc sling <pool> <seed-bead> --on translate \
   --var target_lang=rust --var target_repo=/path/to/target-repo
 ```
+
+## The `reimplement` formula
+
+Import the pack in the target rig and attach the formula to a seed bead
+naming the algorithm and target feature. The seed can narrow supported
+inputs, device and workload scope, comparison margin, and deliverables.
+
+```sh
+gc sling <rig>/gasvillage.polecat <seed> --on reimplement \
+  --var target_repo=/absolute/path/to/target-repo
+```
+
+The formula creates an owned candidate worktree from `base_branch`
+(default `main`). The target repository must already be available locally.
+`worker_target` and `review_worker_target` default to
+`gasvillage.polecat` within the rig. Setup uses a bd-backed CLI and `jq`.
+The executable gate requires Python 3.9 or later and Git.
+
+Freeze the benchmark before optimizing. Pin the same algorithm, exact
+reference version, fixtures, device identity, timing boundaries, and
+inference method. Measure CPU against CPU and each accelerator against the
+same physical accelerator. A prospective device or an unbuildable
+reference can be recorded as unavailable. Candidate authors can read the
+specification, external contract and reference timings for an independent
+first implementation. The next stage audits reference internals to find
+techniques worth trying. The optimization check allows four measured attempts.
+
+### Protocol and receipts
+
+The baseline step records `protocol.md`, raw baseline data, `protocol.json`,
+and `protocol.sha256` in the run artifact directory. The Markdown freezes
+the complete benchmark contract, including the pinned definitions of case
+IDs, workloads, build settings, and how to compute the ratio interval. The
+seal file contains only the hex SHA-256 digest of `protocol.json`.
+
+```json
+{
+  "margin": 0.03,
+  "cases": [
+    {"id": "cpu-small", "availability": "ready", "device": "lab-host/cpu-0", "reference": "reference revision recorded in protocol.md"},
+    {"id": "gpu-small", "availability": "unavailable"}
+  ]
+}
+```
+
+Each attempt commits the candidate before measurement and leaves that
+worktree clean. It writes `attempt-N.json` and the supporting evidence in
+the same artifact directory. All ready cases can be compared again on
+review. A missing ready case is unmeasured. An unavailable case stays in
+the plan and has no measurement row.
+
+```json
+{
+  "candidate_commit": "<exact Git commit>",
+  "protocol_sha256": "<value from protocol.sha256>",
+  "correctness": "pass",
+  "cases": [
+    {
+      "id": "cpu-small",
+      "reference": "reference revision recorded in protocol.md",
+      "reference_device": "lab-host/cpu-0",
+      "candidate_device": "lab-host/cpu-0",
+      "cost_ratio_interval": [0.96, 1.02]
+    }
+  ]
+}
+```
+
+Use `pass`, `fail` or `unverified` for correctness. Ratio bounds
+describe candidate cost divided by reference cost, using reciprocal
+throughput for a higher-is-better metric. An upper bound at or below
+`1 + margin` meets the performance target for that case. A lower bound
+above it means the candidate is behind. Intervals overlapping the cutoff
+are inconclusive.
+
+`decision.json` binds the check to the exact candidate and records the
+per-case and overall disposition. Passing correctness and meeting all
+available comparison targets advances the workflow to independent review
+and reporting. Unavailable comparisons remain inconclusive, including when
+no reference is available. Reaching the attempt cap also advances and
+preserves the attempted measurements. The gate computes the result from
+the receipt and verifies that its pins match. Independent review checks that
+the measurements and their reported uncertainty support the receipt.
+Reviewers can classify their own receipt with:
+
+```sh
+formulas/lib/reimplement-gate.py grade <protocol.json> <protocol.sha256> <review.json> <candidate-commit>
+```
+
+The workflow also records reusable implemented and reference-only techniques,
+including Trick Library IDs or pending entries, and an implementation
+blueprint in `report.md`. Publish that Markdown through the local report
+viewer where available. The report and exact-head review support the
+project's normal decision on delivery. Failed or unverified correctness and
+pending required independent review leave the source open for disposition.
